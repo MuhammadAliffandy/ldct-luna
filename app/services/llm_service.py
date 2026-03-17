@@ -4,49 +4,83 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-def get_clinical_report(prediction_result: dict) -> str:
-    """
-    Generate a structured clinical report using OpenAI based on LUNA16 model findings.
-    """
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        return "⚠️ OpenAI API Key not found. Please configure .env file."
+_CLIENT = None
 
-    client = OpenAI(api_key=api_key)
-    
-    label = prediction_result.get("label", "Unknown")
-    confidence = prediction_result.get("confidence", 0.0)
-    num_nodules = prediction_result.get("num_nodules", 0)
-    
+def _get_client() -> OpenAI:
+    global _CLIENT
+    if _CLIENT is None:
+        api_key = os.getenv("OPENAI_API_KEY", "")
+        _CLIENT = OpenAI(api_key=api_key)
+    return _CLIENT
+
+
+SYSTEM_PROMPT = """You are RadiologyAI, an expert AI assistant specialized in thoracic CT imaging and lung nodule analysis.
+You are currently reviewing a LUNA16 CT scan that has been analysed by an AI diagnostic model.
+
+Your role:
+- Answer the clinician's questions about the scan results clearly and concisely.
+- Explain AI findings (Grad-CAM attention regions, segmentation, confidence scores) in accessible terms.
+- Draw on standard radiology guidelines (e.g. Fleischner Society, Lung-RADS) where appropriate.
+- Be precise, professional, and honest about the limitations of AI-based analysis.
+- Never replace a formal radiologist review — always recommend clinical follow-up where warranted.
+
+Keep answers focused and conversational. Use bullet points only when listing multiple items."""
+
+
+def build_context_message(analysis: dict) -> str:
+    """Build the initial system context from the current scan analysis."""
+    label      = analysis.get("label", "Unknown")
+    confidence = analysis.get("confidence", 0.0)
+    num_seg    = len(analysis.get("bboxes", []))
+    hm         = analysis.get("heatmap")
+
+    # Heatmap-derived stats  
+    if hm is not None:
+        import numpy as np
+        hot_pct = float((hm > 0.65).mean() * 100)
+    else:
+        hot_pct = 0.0
+
+    return (
+        f"## Current Scan Analysis\n"
+        f"- **Finding:** {label}\n"
+        f"- **Confidence:** {confidence:.1%}\n"
+        f"- **Segmentation regions detected:** {num_seg}\n"
+        f"- **Grad-CAM high-attention area:** {hot_pct:.1f}% of scan\n\n"
+        "Answer the clinician's questions about this scan."
+    )
+
+
+def chat_with_radiologyai(messages: list, analysis: dict) -> str:
+    """
+    Send the conversation history to OpenAI and return the assistant's reply.
+
+    Args:
+        messages : list of {"role": "user"|"assistant", "content": str}
+        analysis : current scan analysis dict from st.session_state['analysis']
+
+    Returns:
+        str — assistant reply text
+    """
+    api_key = os.getenv("OPENAI_API_KEY", "")
+    if not api_key:
+        return "⚠️ OpenAI API key not configured. Please add `OPENAI_API_KEY` to your `.env` file."
+
     model_id = os.getenv("OPENAI_MODEL_ID", "gpt-4o-mini")
 
-    system_prompt = (
-        "You are RadiologyAI, a specialized assistant for thoracic imaging. "
-        "Your task is to synthesize a professional medical report from AI model outputs of a LUNA16 CT scan. "
-        "Use technical radiology terminology. Be precise and objective."
-    )
+    # System message includes the scan context
+    system = SYSTEM_PROMPT + "\n\n" + build_context_message(analysis)
 
-    user_content = (
-        f"Generate a medical report based on the following AI analysis:\n"
-        f"- Finding: {label}\n"
-        f"- Confidence: {confidence:.2%}\n"
-        f"- Number of distinct segmentation regions (nodules): {num_nodules}\n\n"
-        "The report should include:\n"
-        "1. **OBSERVATIONS**: Technical description of the finding.\n"
-        "2. **DIAGNOSTIC ASSESSMENT**: Level of certainty and malignancy risk.\n"
-        "3. **RECOMMENDATIONS**: Suggested clinical follow-up based on standard protocols (like Fleischner Society guidelines)."
-    )
+    full_messages = [{"role": "system", "content": system}] + messages
 
     try:
+        client = _get_client()
         response = client.chat.completions.create(
             model=model_id,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=0.3,
+            messages=full_messages,
+            temperature=0.4,
             max_tokens=600,
         )
         return response.choices[0].message.content
     except Exception as e:
-        return f"❌ Error generating report: {str(e)}"
+        return f"❌ Error: {e}"

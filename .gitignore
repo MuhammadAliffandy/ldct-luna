@@ -54,4 +54,11 @@ Thumbs.db
 temp_upload*
 temp_scan*
 luna16_model/
+temp_mhd_upload/
 !luna16_model/.gitkeep
+
+# Notebooks and Utility Scripts
+convert_mhd_to_png.py
+*.mhd
+*.raw
+

@@ -1,16 +1,17 @@
 # --- WEB FRONTEND ---
-streamlit>=1.30.0
-watchdog>=4.0.0
+streamlit==1.55.0
+watchdog==6.0.0
 
 # --- AI & ML ---
 tensorflow==2.16.1
+tensorflow-io-gcs-filesystem==0.37.1
 keras==3.12.1
 numpy==1.26.4
 scikit-learn==1.6.1
 
 # --- IMAGE PROCESSING ---
 opencv-python-headless==4.10.0.84
-SimpleITK>=2.3.0
+SimpleITK==2.5.3
 Pillow>=9.0.0
 
 # --- UTILS ---
