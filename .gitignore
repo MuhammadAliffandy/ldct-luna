@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+venv_new/
+.venv/
+env/
+ENV/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+*/.ipynb_checkpoints/*
+
+# Streamlit
+.streamlit/
+static/
+
+# Environment / Secrets
+.env
+.flaskenv
+secrets.toml
+
+# Operating System
+.DS_Store
+Thumbs.db
+
+# Model Weights & Data (LUNA16 specific)
+*.keras
+*.h5
+*.mhd
+*.raw
+*.zip
+temp_upload*
+temp_scan*
+luna16_model/
+!luna16_model/.gitkeep
