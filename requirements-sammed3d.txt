@@ -1,0 +1,14 @@
+# Optional 3D promptable segmentation stack. Use Python 3.10.
+# For GPU installs, select the PyTorch wheel that matches the CUDA runtime:
+# https://pytorch.org/get-started/locally/
+torch==2.6.0
+torchvision==0.21.0
+torchaudio==2.6.0
+torchio
+opencv-python-headless
+matplotlib
+prefetch_generator
+monai
+edt
+surface-distance
+medim

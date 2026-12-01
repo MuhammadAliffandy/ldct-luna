@@ -4,11 +4,20 @@ import cv2
 import numpy as np
 import SimpleITK as sitk
 from PIL import Image
+from pathlib import Path
 from dotenv import load_dotenv
 
 # Local imports
 from app.services.prediction_engine import PredictionEngine
 from app.services.llm_service import chat_with_radiologyai
+from app.services.sam_med3d_engine import SAMMed3DEngine
+from app.services.volume_io import (
+    discover_dicom_series,
+    hu_window_uint8,
+    mask_nifti_bytes,
+    read_dicom_series,
+    volume_array_zyx,
+)
 
 # --- Initialization ---
 load_dotenv()
@@ -45,15 +54,176 @@ def load_engine():
     model_path = os.getenv("MODEL_PATH", "luna16_model/best_mod_seg_se2_v2.keras")
     return PredictionEngine(model_path)
 
+
+@st.cache_resource
+def load_sam_med3d_engine(checkpoint_path):
+    return SAMMed3DEngine(checkpoint_path)
+
 try:
     engine = load_engine()
 except Exception as e:
-    st.error(f"Failed to load AI Engine: {e}")
-    st.stop()
+    engine = None
+    st.warning(f"2D LUNA16 model is unavailable: {e}. The 3D SAM-Med3D panel can still be used.")
 
 # --- App Layout ---
 st.title("🫁 LDCT AI Diagnostician")
 st.write("Native LDCT integration for Lung Nodule Classification and Segmentation.")
+
+with st.expander("3D DICOM volume · SAM-Med3D", expanded=False):
+    st.caption(
+        "Paste a path visible to the machine running Streamlit. Choose a reconstructed "
+        "CT image series, then place a positive point on the target in voxel coordinates. "
+        "This performs prompt-based 3D segmentation; it does not classify the scan."
+    )
+    dicom_root = st.text_input(
+        "Folder containing the DICOM series",
+        value=os.getenv("DICOM_SERIES_DIR", ""),
+        key="sam3d_dicom_root_input",
+        placeholder="/path/to/one/patient/folder",
+    )
+
+    if st.button("Find DICOM series", key="sam3d_find_series"):
+        try:
+            records = discover_dicom_series(dicom_root)
+            if not records:
+                st.session_state.pop("sam3d_series_records", None)
+                st.error("No DICOM series found in that folder.")
+            else:
+                st.session_state["sam3d_series_records"] = [
+                    (record.uid, record.description, record.file_count, record.directory)
+                    for record in records
+                ]
+                st.session_state["sam3d_series_root"] = str(
+                    Path(dicom_root).expanduser().resolve()
+                )
+                st.session_state.pop("sam3d_volume_image", None)
+                st.session_state.pop("sam3d_volume_mask", None)
+                st.success(f"Found {len(records)} DICOM series.")
+        except Exception as error:
+            st.error(f"Could not scan the DICOM folder: {error}")
+
+    series_records = st.session_state.get("sam3d_series_records", [])
+    if series_records:
+        selected_series = st.selectbox(
+            "Select a reconstructed CT image series",
+            options=series_records,
+            format_func=lambda item: (
+                f"{item[1]} · {item[2]} files · {item[0]} · "
+                f"{Path(item[3]).name or item[3]}"
+            ),
+            key="sam3d_selected_series",
+        )
+        if st.button("Load selected 3D volume", key="sam3d_load_volume"):
+            try:
+                loaded_image = read_dicom_series(
+                    selected_series[3], selected_series[0]
+                )
+                st.session_state["sam3d_volume_image"] = loaded_image
+                st.session_state["sam3d_volume_array"] = volume_array_zyx(loaded_image)
+                st.session_state["sam3d_volume_uid"] = selected_series[0]
+                st.session_state.pop("sam3d_volume_mask", None)
+                st.success("3D volume loaded with its DICOM spacing and orientation.")
+            except Exception as error:
+                st.error(f"Could not load this series as a 3D CT volume: {error}")
+
+    volume_image = st.session_state.get("sam3d_volume_image")
+    volume_array = st.session_state.get("sam3d_volume_array")
+    if volume_image is not None and volume_array is not None:
+        depth, height, width = volume_array.shape
+        st.caption(
+            f"Volume shape (Z, Y, X): {volume_array.shape} · "
+            f"spacing (X, Y, Z): {tuple(round(v, 3) for v in volume_image.GetSpacing())} mm"
+        )
+        current_z = st.slider(
+            "Axial slice to view / prompt",
+            min_value=0,
+            max_value=depth - 1,
+            value=depth // 2,
+            key=f"sam3d_view_z_{st.session_state['sam3d_volume_uid']}",
+        )
+        point_col_x, point_col_y = st.columns(2)
+        with point_col_x:
+            prompt_x = st.slider(
+                "Positive prompt X",
+                min_value=0,
+                max_value=width - 1,
+                value=width // 2,
+                key=f"sam3d_prompt_x_{st.session_state['sam3d_volume_uid']}",
+            )
+        with point_col_y:
+            prompt_y = st.slider(
+                "Positive prompt Y",
+                min_value=0,
+                max_value=height - 1,
+                value=height // 2,
+                key=f"sam3d_prompt_y_{st.session_state['sam3d_volume_uid']}",
+            )
+
+        prompt_preview = cv2.cvtColor(
+            hu_window_uint8(volume_array[current_z]), cv2.COLOR_GRAY2RGB
+        )
+        cv2.drawMarker(
+            prompt_preview,
+            (prompt_x, prompt_y),
+            color=(0, 255, 0),
+            markerType=cv2.MARKER_CROSS,
+            markerSize=15,
+            thickness=2,
+        )
+        st.image(
+            prompt_preview,
+            caption=f"Axial slice z={current_z} · green cross is the positive prompt",
+            clamp=True,
+            use_container_width=True,
+        )
+
+        checkpoint_path = os.getenv("SAM_MED3D_CHECKPOINT", "")
+        if not checkpoint_path:
+            st.info(
+                "Set SAM_MED3D_CHECKPOINT in .env to the downloaded SAM-Med3D "
+                "checkpoint (.pth) to enable inference."
+            )
+        if st.button("Segment 3D volume", key="sam3d_segment_volume"):
+            if not checkpoint_path:
+                st.error("SAM_MED3D_CHECKPOINT is not configured.")
+            else:
+                try:
+                    with st.spinner("Running SAM-Med3D on the 3D volume..."):
+                        sam_engine = load_sam_med3d_engine(checkpoint_path)
+                        if sam_engine.device.type != "cuda":
+                            st.warning(
+                                "No CUDA GPU detected. SAM-Med3D may be very slow or "
+                                "use substantial system memory on CPU."
+                            )
+                        st.session_state["sam3d_volume_mask"] = sam_engine.segment(
+                            volume_image,
+                            (current_z, prompt_y, prompt_x),
+                        )
+                    st.success("3D segmentation finished.")
+                except Exception as error:
+                    st.error(f"SAM-Med3D failed: {error}")
+
+        mask_3d = st.session_state.get("sam3d_volume_mask")
+        if mask_3d is not None:
+            view = hu_window_uint8(volume_array[current_z])
+            overlay = cv2.cvtColor(view, cv2.COLOR_GRAY2RGB)
+            mask_slice = mask_3d[current_z].astype(bool)
+            overlay[mask_slice] = (255, 60, 60)
+            blended = cv2.addWeighted(
+                cv2.cvtColor(view, cv2.COLOR_GRAY2RGB), 0.68, overlay, 0.32, 0
+            )
+            st.image(
+                blended,
+                caption=f"SAM-Med3D mask overlay · slice z={current_z}",
+                use_container_width=True,
+            )
+            st.download_button(
+                "Download segmentation mask (.nii.gz)",
+                data=mask_nifti_bytes(mask_3d, volume_image),
+                file_name="sam_med3d_mask.nii.gz",
+                mime="application/gzip",
+                key="sam3d_download_mask",
+            )
 
 col_input, col_viz = st.columns([1, 1.2], gap="large")
 
@@ -116,23 +286,26 @@ with col_input:
                     st.info("Please upload a .mhd+.raw pair or a .png file.")
 
                 if raw_img is not None:
-                    # Perform Prediction
-                    cls_proba, mask = engine.predict(raw_img)
-                    bboxes = engine.get_bounding_boxes(mask, threshold=threshold)
+                    if engine is None:
+                        st.error("The 2D LUNA16 model is unavailable; use the 3D SAM-Med3D panel or configure MODEL_PATH.")
+                    else:
+                        # Perform Prediction
+                        cls_proba, mask = engine.predict(raw_img)
+                        bboxes = engine.get_bounding_boxes(mask, threshold=threshold)
 
-                    # Grad-CAM (heatmap returned at native conv resolution ~32×32)
-                    with st.spinner("Computing Grad-CAM attention map..."):
-                        heatmap, gc_cls, gc_prob = engine.compute_gradcam(raw_img)
+                        # Grad-CAM (heatmap returned at native conv resolution ~32×32)
+                        with st.spinner("Computing Grad-CAM attention map..."):
+                            heatmap, gc_cls, gc_prob = engine.compute_gradcam(raw_img)
 
-                    # Save to session
-                    st.session_state['analysis'] = {
-                        "raw":    raw_img,
-                        "mask":   mask,
-                        "bboxes": bboxes,
-                        "proba":  cls_proba,
-                        "heatmap": heatmap,
-                    }
-                    st.success("Analysis Complete!")
+                        # Save to session
+                        st.session_state['analysis'] = {
+                            "raw":    raw_img,
+                            "mask":   mask,
+                            "bboxes": bboxes,
+                            "proba":  cls_proba,
+                            "heatmap": heatmap,
+                        }
+                        st.success("Analysis Complete!")
 
             except Exception as e:
                 st.error(f"Error: {e}")
