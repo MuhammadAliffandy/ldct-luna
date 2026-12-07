@@ -165,6 +165,7 @@ class SAMMed3DEngine:
                 image_pe=self.model.prompt_encoder.get_dense_pe(),
                 sparse_prompt_embeddings=sparse_embeddings,
                 dense_prompt_embeddings=dense_embeddings,
+                multimask_output=False,
             )
             mask_prob = self.functional.interpolate(
                 low_res_masks,

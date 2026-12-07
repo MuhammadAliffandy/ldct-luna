@@ -62,6 +62,8 @@ temp_scan*
 temp_dicom_upload/
 data/
 datasets/
+ldct_work/
+runs/
 dicom/
 DICOM*/
 luna16_model/

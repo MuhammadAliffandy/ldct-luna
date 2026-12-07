@@ -1,0 +1,145 @@
+# LDCT on DGX H100
+
+This is the primary workflow for the TCIA LDCT dataset on DGX. The LUNA16
+Colab notebook remains a separate pilot. The source path below is transcribed
+from the terminal screenshot and must be verified on DGX; this setup has not
+connected to that machine or inspected its files.
+
+## Environment and inventory
+
+From the project checkout on DGX, run:
+
+```bash
+conda create -n ldct-sammed3d python=3.10 -y
+conda activate ldct-sammed3d
+pip install -r requirements-dgx.txt
+nvidia-smi
+python -c 'import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))'
+
+export LDCT_DATA_ROOT="$HOME/raid/Clara/new_drive/LDCT_and_Projection_Data_Chest"
+export LDCT_WORK_ROOT="$HOME/raid/Clara/ldct_work"
+test -d "$LDCT_DATA_ROOT"
+df -h "$LDCT_DATA_ROOT"
+findmnt -T "$LDCT_DATA_ROOT"
+
+python -u scripts/dgx_ldct.py inventory \
+  --root "$LDCT_DATA_ROOT" --output "$LDCT_WORK_ROOT"
+```
+
+`df` and `findmnt` identify the backing filesystem. A directory called
+`new_drive` does not establish that this is Google Drive. If it is a remote
+mount, stage the selected reconstructed image series on local DGX storage
+before sustained training. Keep the output outside the source dataset.
+
+The inventory reads headers without pixels, skips subdirectories named with
+`projection` by default, and writes:
+
+- `series.csv`: available series, patient, dose hints, kernel, slice counts,
+  and size of unique DICOM instances scanned. Dose hints come from descriptions
+  and may be unknown; inspect them before selecting cases.
+- `inventory.json`: exact instance lists, deduplicated by SOP Instance UID.
+- `label_candidates.txt`: filename matches and DICOM SEG files requiring review.
+  A filename match does not establish that a mask exists or matches a CT.
+- `read_errors.json`: inaccessible or unreadable files.
+
+Projection data can contain millions of instances and is excluded from the
+segmentation path. Use `--include-projections` only for a complete header
+inventory; it may take much longer. Inventory size is not a download completion
+percentage, since missing instances cannot be counted without an expected list.
+
+## Convert the first available low-dose CT volumes
+
+```bash
+python -u scripts/dgx_ldct.py convert \
+  --output "$LDCT_WORK_ROOT" --dose low --limit 5
+```
+
+This writes HU CT volumes under `images/`, retaining the original physical
+geometry. It sorts slices by physical position and rejects duplicate positions,
+irregular spacing, and orientation changes. These checks cannot prove that an
+entire series was downloaded; compare the instance count with source metadata
+before using a final dataset. Enhanced CT is listed but not automatically
+converted. Failures are recorded in `conversion_errors.json`.
+
+If no low-dose series are recognized, inspect `series.csv` before choosing
+`--dose full` or `--dose all`. Use `--limit 0` to convert all eligible selected
+series. The source files are read only. Reruns reuse existing converted images
+and rewrite `training_manifest_template.csv`; keep reviewed labels in a separate
+manifest file so rerunning conversion does not erase your edits.
+
+## Establish labels before training
+
+The [TCIA collection](https://www.cancerimagingarchive.net/collection/ldct-and-projection-data/)
+provides reconstructed CT images, projection data and clinical reports. Clinical
+coordinates, diagnosis and a full-dose CT volume must not be treated as a
+voxelwise segmentation mask. Low-dose reconstructions are available only for
+some scanner cases. Pairing series requires matching reconstruction settings
+and geometry, not just patient ID; this script does not assume automatic
+low/full-dose pairs.
+
+Copy `training_manifest_template.csv` to `training_manifest.csv`. For each
+included row, fill `label` with the path to a reviewed binary NIfTI mask for
+the chosen target (for example nodules). Image and label must share size,
+spacing, origin and direction. Mask voxels must be 0/1 and contain foreground.
+Use one consistent target across the manifest. DICOM SEG needs conversion and
+geometry review before use as a NIfTI training label. Do not mix nodules and
+whole-lung masks as one target.
+
+The template assigns splits by patient ID to keep studies and dose variants of
+one patient together. A small pilot can end up without validation cases; assign
+at least one separate patient to validation or convert more cases. With no
+verified masks, run prompted inference and review/annotate masks first. Raw
+model predictions are pseudo-labels, not independent expert annotations.
+
+## Prompted inference and mask review
+
+Download `sam_med3d_turbo.pth` from the
+[official checkpoint link](https://github.com/uni-medical/SAM-Med3D#-checkpoint).
+Use actual local paths below. The positive point is given in voxel order Z Y X
+and must lie inside the target structure, selected in a CT viewer.
+
+```bash
+python -u scripts/dgx_ldct.py infer \
+  --image /absolute/path/to/converted_ct.nii.gz \
+  --checkpoint /absolute/path/to/sam_med3d_turbo.pth \
+  --point 120 256 256 \
+  --mask-output /absolute/path/to/mask_for_review.nii.gz
+```
+
+The numbers above are illustrative, not coordinates from your CT. Review and
+correct the predicted mask in a tool such as 3D Slicer before assigning it as a
+training label. For multiple separate targets, annotate the full intended label;
+a single prompted ROI prediction may not cover the entire volume.
+
+## Single-GPU pilot fine-tuning
+
+After image/mask pairs are reviewed:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -u scripts/train_ldct_sammed3d.py \
+  --manifest "$LDCT_WORK_ROOT/training_manifest.csv" \
+  --checkpoint /absolute/path/to/sam_med3d_turbo.pth \
+  --output "$LDCT_WORK_ROOT/runs/nodule_pilot" --epochs 5
+```
+
+This trains the SAM-Med3D mask decoder with the image and prompt encoders frozen,
+one volume/ROI at a time on a single H100. It uses BF16, a positive prompt drawn
+from the target mask, the same 1.5 mm / 128-cube preprocessing as the app, and
+BCE plus Dice loss. It checks binary labels and image/mask geometry before each
+sample, and refuses to train if labels or a separate validation patient are
+missing. Very small targets can disappear at 1.5 mm; those cases need review.
+
+Progress includes case counts and percentage per phase. `metrics.jsonl` records
+train and validation losses and Dice. Dice measures the prompted ROI, not
+whole-volume detection or automatic nodule finding. `latest.pth` permits
+resuming at the next completed epoch; `best.pth` holds the highest validation
+Dice. Repeat the training command with `--resume` to load `latest.pth`. The
+`--epochs` value is the total target epoch count, not extra epochs. Checkpoints
+are saved locally to the output path; choose persistent storage and back it up.
+This is a small-data decoder pilot, not a reproduction of the full official
+multi-click, full-model training recipe. GPU training has not been run on DGX.
+
+Use the trained `best.pth` as `SAM_MED3D_CHECKPOINT` in the app after reviewing
+validation predictions. Patient-level splits do not guarantee a clean
+foundation-model benchmark: check the pretrained model's training datasets
+before claiming an unseen test cohort.

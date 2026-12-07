@@ -1,0 +1,4 @@
+# Install a CUDA-enabled PyTorch build for the DGX environment first.
+-r requirements-sammed3d.txt
+SimpleITK==2.5.3
+pydicom>=3.0,<4
