@@ -191,6 +191,34 @@ nvidia-smi
 python -c 'import platform, torch; print(platform.python_implementation(), torch.__version__, torch.cuda.is_available()); assert torch.cuda.is_available()'
 ```
 
+For the one-volume pilot, export an overview and download the official turbo
+checkpoint into persistent project storage:
+
+```bash
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/prepare_ldct_inference.py \
+  --work-dir ~/raid/Clara/ldct_work --download-checkpoint
+```
+
+The script selects the image from the conversion manifest only when exactly
+one CT is present; otherwise pass `--image`. `preview/volume_info.json` records
+the volume shape, geometry and coordinate convention. `preview/overview.png`
+shows up to sixteen axial slices using a lung window. These sparse thumbnails
+are for navigation; they do not locate or rule out nodules. Use a CT viewer for
+target selection and review the adjacent slices.
+
+To export a particular native-resolution slice, rerun with `--slice Z` using an
+actual slice index. It writes a coordinate grid in `preview/slice_zXXXX.png`.
+The image is displayed in native voxel order, with X increasing right and Y
+down; no radiological left/right convention is implied. Slice indices start
+at zero and prompts use Z Y X. Do not treat thumbnail pixels or the preview's
+40-pixel label margin as CT coordinates.
+
+The checkpoint is about 402 MB and its SHA256 is checked against the published
+Hugging Face file before the final `.pth` is created. Existing valid downloads
+are reused. An interrupted `.partial` download restarts on the next run.
+The downloader has mocked-network tests; the official weights and GPU inference
+have not been downloaded or run on the DGX by this workspace.
+
 Download `sam_med3d_turbo.pth` from the
 [official checkpoint link](https://github.com/uni-medical/SAM-Med3D#-checkpoint).
 Use actual local paths below. The positive point is given in voxel order Z Y X
