@@ -1,5 +1,8 @@
 # Dataset-driven TCIA LDCT workflow
 
+For unattended data preparation and an exploratory overnight training run,
+use [OVERNIGHT_TRAINING.md](OVERNIGHT_TRAINING.md).
+
 ## Primary task: paired 3D denoising
 
 The [TCIA LDCT-and-Projection-data collection](https://www.cancerimagingarchive.net/collection/ldct-and-projection-data/)

@@ -92,13 +92,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, default=Path("~/raid/Clara/ldct_work"))
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--manifest", type=Path, help="Optional frozen pair/split manifest for this run")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--low-uid", help="Select a pair when the manifest contains more than one")
     parser.add_argument("--patch", nargs=3, type=int, default=[64, 128, 128])
     parser.add_argument("--overlap", type=float, default=0.5)
     args = parser.parse_args()
     work = args.work_dir.expanduser().resolve()
-    rows, _ = read_pairs(work / "denoising_pairs.csv", smoke=True)
+    manifest = args.manifest.expanduser().resolve() if args.manifest else work / "denoising_pairs.csv"
+    rows, _ = read_pairs(manifest, smoke=True)
     selected = [r for r in rows if not args.low_uid or r["low_uid"] == args.low_uid]
     if len(selected) != 1:
         parser.error("Select exactly one pair with --low-uid")
@@ -134,12 +136,14 @@ def main():
     temp.replace(output / "denoised.nii.gz")
     comparison_preview(array, prediction, target, output / "comparison.png")
     report = {"patient_id": row["patient_id"], "low_uid": row["low_uid"], "checkpoint": str(checkpoint),
+              "manifest": str(manifest), "manifest_split": row.get("split"),
               "checkpoint_epoch": state["epoch"], "smoke_checkpoint": state["smoke_test"],
               "evaluation_role": "descriptive case comparison; no held-out performance claim",
               "metric_domain": "all voxels on the same native grid, HU clipped to [-1000,1000]; PSNR range=2000 HU",
               "outside_window_output": "source HU retained outside [-1000,1000]",
               "patch_zyx": args.patch, "overlap": args.overlap,
               "frame_uid_exception_reviewed": row.get("frame_uid_exception_reviewed", ""),
+              "frame_uid_exception_auto_screened": row.get("frame_uid_exception_auto_screened", ""),
               "review_note": row.get("review_note", ""),
               **comparison_metrics(array, prediction, target)}
     (output / "metrics.json").write_text(json.dumps(report, indent=2, allow_nan=False))

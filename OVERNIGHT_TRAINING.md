@@ -1,0 +1,122 @@
+# DGX overnight LDCT pilot
+
+From the DGX repository terminal, start the runner with:
+
+```bash
+git pull origin main
+bash scripts/start_ldct_overnight.sh
+```
+
+Wait for `Runner launched, PID=...`. The process runs with nohup and redirected
+input/output, so normal SSH disconnection does not end it. The setup uses the
+verified CPython interpreter and the existing rclone configuration; no login
+or new approval prompt is expected during the run. The script checks required
+tools before launching. It can find rclone in the previous Conda environment
+if needed. That executable's environment is not used as the Python interpreter.
+
+## Planned work
+
+- Target: 20 distinct `C###` patient folders, one nonempty low-dose image
+  series per folder, plus candidate full-dose sibling reconstructions.
+- This is an exploratory pilot size, not a sample-size justification or the
+  entire TCIA collection. Actual patient IDs come from DICOM metadata.
+- Up to two hours are reserved for acquisition. Existing identical files are
+  skipped by rclone. Network/listing calls have finite retries/timeouts.
+- Only locally staged reconstructed images are used. Source projections and
+  the mounted Drive filesystem are excluded from training.
+- Copy counts/bytes are compared with remote folder listings; partial or
+  unaccounted-for copies are excluded. This cannot prove the remote source
+  itself is a complete TCIA series. Usual DICOM geometry checks still apply.
+- Previous pair-specific reviews remain bound to file hashes and metadata.
+  C002's original limited review note is retained, without upgrading its scope.
+
+## Unattended treatment of different Frame of Reference UIDs
+
+Human review is not fabricated. The runner explicitly enables a separate
+automated exploratory screen only when patient, study, kernel, slice metadata
+and native voxel grid agree and the only block is different frame UIDs.
+It uses clipped/smoothed 3 mm images, global and regional intensity correlation,
+and a coarse phase-correlation shift estimate. Passing requires global NCC
+>=0.97, zero estimated coarse shift, at least eight informative regions, and
+>=90% of those regions with NCC >=0.90. Missing metadata, differing geometry,
+ambiguous target series or a failed screen remain excluded.
+
+Passing pairs are recorded as `frame_uid_exception_auto_screened`, with the
+screen measurements in `pairing_assessment.json`. They are not stored as human
+review decisions. This coarse screen cannot prove subvoxel/local alignment
+or replace full-volume research review. The run and its validation results
+remain exploratory. The synthetic tests check same/noisy versus translated
+volumes and insufficient contrast; the thresholds have not been clinically
+validated on the actual DGX cohort.
+
+## Training, fallback and stopping
+
+With >=3 accepted patients, start a fresh small residual 3D U-Net. Keep C002
+in training. Allocate 20% of the accepted patients to validation, at least one
+and at most four (16 train / 4 val if 20 pass). The manifest and patient IDs
+are frozen in the run directory. No smoke checkpoint is reused for this split.
+One idle permitted GPU is chosen; the runner respects CUDA_VISIBLE_DEVICES and
+does not terminate another GPU process. If GPUs remain busy, status records
+the wait and stops at the training deadline.
+
+Training uses 200 steps per epoch, eight random patches from a loaded pair
+before selecting another, BF16, gradient clipping, and checkpoints after each
+epoch. `best.pth` is selected by deterministic validation patch PSNR;
+`latest.pth` also saves interrupted-epoch progress. Resume requires an identical
+manifest fingerprint. If training fails, one smaller-patch retry uses the last
+checkpoint when available. Changing patch shape can change model behavior;
+the retry configuration is logged.
+
+If fewer than three patients pass, the runner uses only the existing reviewed
+C002 pilot manifest. This fallback is explicitly `fallback_smoke_no_validation`
+and capped at 30 total epochs. Compatible old smoke weights can be copied into
+the new run before continuation; the original files are preserved. It is not
+reported as independent validation or as a completed 20-patient experiment.
+If even the reviewed fallback is unavailable, status reports `blocked` and
+the actual reason rather than waiting for interaction.
+
+The default end is the next 08:00 Asia/Jakarta. Training stops around 07:50,
+saving the current weights, to reserve time for an inference comparison.
+Commands still running at the overall deadline receive SIGTERM, with up to
+90 seconds for cleanup before termination. Model training handles SIGTERM
+at a batch boundary and saves a partial epoch. Final inference uses a validation
+case if available, otherwise the C002 fallback. A final JSON report records
+the mode, actual split, errors and checkpoints even if a later stage fails.
+The script has local CPU/mock orchestration tests; this overnight job has not
+been launched on DGX by the coding workspace.
+
+## Monitoring and morning files
+
+```bash
+cat ~/raid/Clara/ldct_work/overnight_latest/status.json
+tail -F ~/raid/Clara/ldct_work/overnight_latest/training.log
+cat ~/raid/Clara/ldct_work/overnight_latest/morning_report.json
+```
+
+Each start gets a new `overnight_runs/YYYYMMDD_HHMMSS_PID/` directory.
+`overnight_latest` points to the newest successfully launched runner. A lock
+prevents overlapping overnight runners for the same work directory.
+
+- `runner.log` and phase-specific logs: progress and errors.
+- `status.json`: current phase and actual outcomes.
+- `training_manifest.csv` and `.split.json`: frozen experiment split.
+- `model/best.pth`, `model/latest.pth`, `model/metrics.jsonl`: trained outputs.
+- `predictions/comparison.png`, `predictions/metrics.json`: final case comparison,
+  if inference completed before the deadline.
+- `morning_report.json`: final report. Check its mode and error/status fields;
+  a launch message alone does not prove acquisition or training succeeded.
+
+To request a graceful stop:
+
+```bash
+kill -TERM "$(cat ~/raid/Clara/ldct_work/overnight_latest/runner.pid)"
+```
+
+Optional settings are passed through the launcher:
+
+```bash
+bash scripts/start_ldct_overnight.sh --patients 20 --until '2026-12-08T08:00:00+07:00'
+```
+
+Choose a future timestamp at least 30 minutes away. The simple default command
+calculates the next morning automatically.

@@ -3,10 +3,13 @@
 import argparse
 from collections import OrderedDict
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
 import random
+import signal
+import time
 
 import numpy as np
 import SimpleITK as sitk
@@ -96,13 +99,15 @@ class PatchSampler:
         return torch.from_numpy(x.copy())[None, None], torch.from_numpy(y.copy())[None, None]
 
 
-def evaluate(model, rows, sampler, device):
+def evaluate(model, rows, sampler, device, stop=None):
     model.eval()
     rng = np.random.default_rng(1234)
     errors, baseline, l1 = [], [], []
     with torch.no_grad():
         for row in rows:
             for _ in range(4):
+                if stop and stop():
+                    return {"validation_incomplete": True, "validation_patches": len(errors)}
                 x, y = (v.to(device) for v in sampler.sample(row, rng))
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     result = model(x)
@@ -125,10 +130,20 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--stop-at", type=float, default=0, help="UTC Unix timestamp for graceful checkpoint-and-stop")
+    parser.add_argument("--patches-per-pair", type=int, default=1, help="Reuse a loaded pair for this many consecutive random patches")
     args = parser.parse_args()
-    if min(args.patch) < 4 or args.epochs < 1 or args.steps < 1 or args.lr <= 0:
+    if min(args.patch) < 4 or args.epochs < 1 or args.steps < 1 or args.lr <= 0 or args.patches_per_pair < 1:
         parser.error("patch dimensions >=4, epochs/steps/lr >0 required")
     train, val = read_pairs(args.manifest.expanduser().resolve(), args.smoke_test)
+    fingerprint = hashlib.sha256(json.dumps(sorted(train + val, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
+    interrupted = [False]
+    def request_stop(signum, frame):
+        interrupted[0] = True
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    def stop():
+        return interrupted[0] or bool(args.stop_at and time.time() >= args.stop_at)
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("This pilot configuration requires a CUDA GPU with BF16 support (DGX H100)")
     torch.manual_seed(42)
@@ -145,36 +160,55 @@ def main():
         state = torch.load(latest, map_location=device, weights_only=False)
         if state["smoke_test"] != args.smoke_test:
             raise ValueError("Use separate output directories for smoke and validation runs")
+        if state.get("manifest_fingerprint") not in (None, fingerprint):
+            raise ValueError("Resume manifest differs from the checkpoint; start a new output run")
+        if state.get("manifest_fingerprint") is None and not args.smoke_test:
+            raise ValueError("Legacy checkpoint lacks manifest provenance; do not resume for validation")
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         start, best = state["epoch"], state["best_val_psnr"]
     sampler = PatchSampler(args.patch)
     (args.output / "config.json").write_text(json.dumps({**vars(args), "task": "paired_3d_denoising",
         "architecture": "small_residual_unet3d", "train_pairs": len(train), "val_pairs": len(val),
-        "normalization": "HU clipped [-1000,1000], divided by 1000", "seed": 42}, default=str, indent=2))
+        "normalization": "HU clipped [-1000,1000], divided by 1000", "seed": 42,
+        "manifest_fingerprint": fingerprint, "train_patient_ids": sorted({r["patient_id"] for r in train}),
+        "val_patient_ids": sorted({r["patient_id"] for r in val})}, default=str, indent=2))
     for index in range(start, args.epochs):
+        if stop():
+            print("Stop requested before epoch; existing checkpoints retained", flush=True)
+            break
         model.train()
         losses = []
         for step in range(args.steps):
-            row = train[int(rng.integers(len(train)))]
+            if stop():
+                break
+            if step % args.patches_per_pair == 0:
+                row = train[int(rng.integers(len(train)))]
             x, y = (v.to(device) for v in sampler.sample(row, rng))
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 prediction = model(x)
                 loss = F.l1_loss(prediction.float(), y)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             losses.append(loss.item() * 1000)
             print(f"epoch {index+1}/{args.epochs} step {step+1}/{args.steps} ({100*(step+1)/args.steps:.0f}%) train_MAE_HU={losses[-1]:.3f}", flush=True)
-        metrics = {"epoch": index + 1, "mode": "smoke_no_validation" if args.smoke_test else "patient_split_validation",
+        if not losses:
+            break
+        complete = len(losses) == args.steps
+        metrics = {"epoch": index + 1, "epoch_complete": complete, "steps_completed": len(losses),
+                   "mode": "smoke_no_validation" if args.smoke_test else "patient_split_validation",
                    "train_patch_mae_hu": float(np.mean(losses))}
-        if val:
-            metrics.update(evaluate(model, val, sampler, device))
-        improved = bool(val) and metrics["val_patch_psnr_db"] > best
+        if val and not stop():
+            metrics.update(evaluate(model, val, sampler, device, stop))
+        improved = "val_patch_psnr_db" in metrics and metrics["val_patch_psnr_db"] > best
         if improved:
             best = metrics["val_patch_psnr_db"]
         state = {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
-                 "epoch": index + 1, "best_val_psnr": best, "smoke_test": args.smoke_test,
+                 "epoch": index + 1 if complete else index, "epoch_complete": complete,
+                 "steps_completed_in_epoch": len(losses), "manifest_fingerprint": fingerprint,
+                 "best_val_psnr": best, "smoke_test": args.smoke_test,
                  "architecture": "small_residual_unet3d", "normalization": "HU_clip_1000_div_1000"}
         temp = args.output / "latest.partial.pth"
         torch.save(state, temp)
@@ -184,6 +218,9 @@ def main():
         with (args.output / "metrics.jsonl").open("a") as handle:
             handle.write(json.dumps(metrics) + "\n")
         print(json.dumps(metrics), flush=True)
+        if stop():
+            print("Deadline/signal reached; latest checkpoint saved", flush=True)
+            break
 
 
 if __name__ == "__main__":

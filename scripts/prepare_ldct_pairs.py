@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import SimpleITK as sitk
@@ -134,7 +135,7 @@ def export_pair_qc(a, b, target):
             "qc_note": "Sparse native-index planes; not proof of registration. Review full volumes and acquisition provenance."}
 
 
-def prepare(work, reviewed_frame_pairs=(), review_note=""):
+def prepare(work, reviewed_frame_pairs=(), review_note="", auto_screen_frame=False):
     reviewed_frame_pairs = set(tuple(pair) for pair in reviewed_frame_pairs)
     if reviewed_frame_pairs and not review_note.strip():
         raise ValueError("Supply --review-note documenting acquisition/alignment review for the exact pair")
@@ -173,7 +174,20 @@ def prepare(work, reviewed_frame_pairs=(), review_note=""):
                 assessment = assess_pair(low, full, a, b, reviewed)
                 assessment.update(low_uid=low["series_uid"], full_uid=full["series_uid"],
                                   review_note=note, previous_review_reused=reused_review,
-                                  previous_review_stale=bool(stored and not reused_review))
+                                  previous_review_stale=bool(stored and not reused_review),
+                                  frame_uid_exception_auto_screened=False)
+                frame_only = assessment["blocking_reasons"] and all(
+                    reason.startswith("different frame_of_reference_uid;") for reason in assessment["blocking_reasons"])
+                if auto_screen_frame and frame_only and assessment["same_grid"]:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                    from ldct_alignment import screen_alignment
+                    screen = screen_alignment(a, b)
+                    assessment["automated_alignment_screen"] = screen
+                    if screen["passed"]:
+                        assessment["blocking_reasons"] = []
+                        assessment["frame_uid_exception_auto_screened"] = True
+                        note = "Automated exploratory alignment screen passed; not human-reviewed or full-volume registration proof."
+                        assessment["review_note"] = note
                 if assessment["same_grid"]:
                     target = work / "pair_qc" / f'{low["series_uid"]}__{full["series_uid"]}.png'
                     assessment.update(export_pair_qc(a, b, target))
@@ -182,11 +196,12 @@ def prepare(work, reviewed_frame_pairs=(), review_note=""):
             if reason:
                 review.append({"low_uid": low["series_uid"], "full_uid": full["series_uid"], "reason": reason})
             else:
-                matches.append((full, full_path, assessment["frame_uid_exception_reviewed"], note))
+                matches.append((full, full_path, assessment["frame_uid_exception_reviewed"], note,
+                                assessment["frame_uid_exception_auto_screened"]))
         if len(matches) != 1:
             review.append({"low_uid": low["series_uid"], "reason": f"expected one unambiguous matching target; found {len(matches)}"})
             continue
-        full, full_path, frame_exception, note = matches[0]
+        full, full_path, frame_exception, note, automatic_frame = matches[0]
         if frame_exception:
             key = low["series_uid"], full["series_uid"]
             review_cache[key] = {"low_uid": key[0], "full_uid": key[1], "low": binding(low), "full": binding(full),
@@ -195,10 +210,11 @@ def prepare(work, reviewed_frame_pairs=(), review_note=""):
         pairs.append({"patient_id": low["patient_id"], "low_uid": low["series_uid"], "full_uid": full["series_uid"],
                       "low_image": str(low_path), "full_image": str(full_path), "split": split,
                       "frame_uid_exception_reviewed": frame_exception,
-                      "review_note": note if frame_exception else ""})
+                      "frame_uid_exception_auto_screened": automatic_frame,
+                      "review_note": note if frame_exception or automatic_frame else ""})
     with (work / "denoising_pairs.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=["patient_id", "low_uid", "full_uid", "low_image", "full_image", "split",
-                                                   "frame_uid_exception_reviewed", "review_note"])
+                                                   "frame_uid_exception_reviewed", "frame_uid_exception_auto_screened", "review_note"])
         writer.writeheader()
         writer.writerows(pairs)
     (work / "pairing_review.json").write_text(json.dumps(review, indent=2))
@@ -222,6 +238,7 @@ def prepare(work, reviewed_frame_pairs=(), review_note=""):
                "available_low_dose_patients": sorted({r["patient_id"] for r in lows if r.get("patient_id")}),
                "matched_patient_ids": sorted({r["patient_id"] for r in pairs}),
                "reused_frame_reviews": sum(r.get("previous_review_reused", False) for r in assessments),
+               "automatically_screened_pairs": sum(r["frame_uid_exception_auto_screened"] for r in pairs),
                "task": "paired 3D denoising, low-dose input / full-dose reference",
                "note": "Metadata/grid agreement is necessary; review image correspondence before interpreting training results."}
     (work / "denoising_summary.json").write_text(json.dumps(summary, indent=2))
@@ -236,11 +253,12 @@ if __name__ == "__main__":
                         help="Exact pair whose different frame UIDs have been reviewed; other checks remain mandatory")
     parser.add_argument("--review-note", default="")
     parser.add_argument("--archive-reviews-only", action="store_true", help="Bind existing reviewed decisions before inventory/conversion is repeated")
+    parser.add_argument("--auto-screen-frame-mismatch", action="store_true", help="Exploratory automated image alignment screening; does not claim human review")
     args = parser.parse_args()
     if args.archive_reviews_only:
         work = args.work_dir.expanduser().resolve()
         cache = archive_reviews(work, json.loads((work / "inventory.json").read_text()))
         print(f"Stored {len(cache)} pair-specific review records; notes and original review scope retained")
         raise SystemExit(0)
-    if not prepare(args.work_dir.expanduser().resolve(), args.reviewed_frame_pair, args.review_note):
+    if not prepare(args.work_dir.expanduser().resolve(), args.reviewed_frame_pair, args.review_note, args.auto_screen_frame_mismatch):
         raise SystemExit("No verified candidate pair. Read pairing_review.json; do not start paired training.")
