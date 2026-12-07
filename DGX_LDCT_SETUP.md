@@ -14,11 +14,8 @@ can be slow.
 From the project checkout on DGX, run:
 
 ```bash
-conda create -n ldct-sammed3d python=3.10 -y
-conda activate ldct-sammed3d
-pip install -r requirements-dgx.txt
-nvidia-smi
-python -c 'import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))'
+bash scripts/setup_dgx_cpython.sh
+conda activate ~/raid/Clara/envs/ldct-cpython
 
 export LDCT_DATA_ROOT="$HOME/raid/Clara/new_drive/LDCT_and_Projection_Data_Chest"
 export LDCT_WORK_ROOT="$HOME/raid/Clara/ldct_work"
@@ -34,6 +31,29 @@ python -u scripts/dgx_ldct.py inventory \
 `new_drive` does not establish that this is Google Drive. If it is a remote
 mount, stage the selected reconstructed image series on local DGX storage
 before sustained training. Keep the output outside the source dataset.
+
+The setup script explicitly selects a CPython 3.10 Conda build and installs
+only the four preprocessing dependencies first. It puts the environment,
+temporary files and its Conda package cache under the RAID project directory.
+It checks the interpreter and imports before reporting success. It does not
+replace the old `ldct-sammed3d` environment. Override `LDCT_ENV_PREFIX` or
+`LDCT_RUNTIME_ROOT` if a different local storage location is needed.
+
+On this DGX, the `python` command in the old environment reported `GraalVM`,
+and pydicom's Pillow decoder import failed with `features` undefined. The
+interpreter mismatch must be resolved before reinstalling compiled packages.
+An environment name does not establish its Python implementation. Call the
+new interpreter explicitly if shell aliases or path settings still select
+GraalVM:
+
+```bash
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/dgx_ldct.py inventory \
+  --root ~/raid/Clara/ldct_local --output ~/raid/Clara/ldct_work
+```
+
+This bypasses shell aliases; `-I` also ignores inherited Python path settings.
+Do not reuse binary packages copied from the GraalVM environment. Conda setup
+on the actual DGX has not been executed from this workspace.
 
 The inventory reads headers without pixels and skips explicit projection-series
 folders such as `1-Low Dose Projections-81735`, `Full Dose Projections`, or
@@ -160,6 +180,16 @@ verified masks, run prompted inference and review/annotate masks first. Raw
 model predictions are pseudo-labels, not independent expert annotations.
 
 ## Prompted inference and mask review
+
+Install the GPU stack in the verified CPython environment before inference or
+training, then verify that PyTorch can use CUDA:
+
+```bash
+conda activate ~/raid/Clara/envs/ldct-cpython
+python -m pip install --no-cache-dir -r requirements-dgx.txt
+nvidia-smi
+python -c 'import platform, torch; print(platform.python_implementation(), torch.__version__, torch.cuda.is_available()); assert torch.cuda.is_available()'
+```
 
 Download `sam_med3d_turbo.pth` from the
 [official checkpoint link](https://github.com/uni-medical/SAM-Med3D#-checkpoint).
