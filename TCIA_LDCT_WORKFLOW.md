@@ -134,10 +134,60 @@ FULL_UID --review-note 'description of acquisition/alignment review'`.
 This only permits the frame-UID mismatch for that pair. Patient, study, kernel,
 slice metadata and geometry checks still apply, as does unique target matching.
 Missing frame UIDs remain blocked. The exception and review note are recorded
-in the manifest/assessment. Subsequent default preparation runs require the
-declaration again; copy an accepted manifest if maintaining a reviewed run.
+in the manifest/assessment. The review is now persisted with hashes of both
+converted image files plus their metadata and geometry. Default preparation
+can reuse the exact prior decision while these bindings remain unchanged.
+Original review scope/limitations remain in the note. A review of C002 does
+not approve another patient or establish full-volume alignment.
 Do not declare a review merely to clear the error message. A geometric mismatch
 requires separate acquisition/registration work before supervised training.
+
+## After staging additional low-dose series
+
+The last staging command requested at most five image-series folders. That
+does not establish five independent patients or a complete TCIA collection.
+With staging complete, run:
+
+```bash
+git pull origin main
+bash scripts/prepare_tcia_denoising.sh
+```
+
+The helper first archives previous accepted UID reviews, then stages candidate
+full-dose siblings and repeats inventory, conversion and pairing. Migrating an
+old report without file hashes requires matching prior metadata/geometry and
+image modification times no later than the report; changed or ambiguous old
+evidence is not migrated. Later reuse requires matching file SHA256 hashes,
+metadata and geometry. Reviews are stored in `frame_uid_reviews.json`.
+
+The summary prints `available_low_dose_patients`, `matched_patient_ids`,
+`patients` and `reused_frame_reviews`. `pair_qc_index.csv` maps each candidate
+pair to its patient, preview and blocking reasons. New frame-UID mismatches
+still need pair-specific review; do not apply the C002 exception to all files.
+Current DGX counts must be read from that output and cannot be inferred from
+the requested staging limit.
+
+Once at least two independent patients have accepted pairs, create a separate
+manifest with one validation patient. C002 stays in training because it was
+already used for development:
+
+```bash
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/split_ldct_patients.py \
+  --manifest ~/raid/Clara/ldct_work/denoising_pairs.csv \
+  --output ~/raid/Clara/ldct_work/denoising_trainval.csv \
+  --validation-patients 1 --keep-train-patient C002
+
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/train_ldct_denoising.py \
+  --manifest ~/raid/Clara/ldct_work/denoising_trainval.csv \
+  --output ~/raid/Clara/ldct_work/runs/denoising_multipatient \
+  --epochs 10 --steps 100
+```
+
+Use fresh weights and this new output directory; do not resume the old smoke
+checkpoint for a newly assigned validation split. All series of one patient
+stay together. The split and seed are recorded in
+`denoising_trainval.split.json`. The original accepted-pair manifest and smoke
+checkpoint remain available. This is pilot validation, not a final test cohort.
 
 The existing app's CT preview and prompted SAM-Med3D path remain separate from
 this trainer. This change does not claim a trained denoising checkpoint or a
