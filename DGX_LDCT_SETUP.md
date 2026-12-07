@@ -7,6 +7,10 @@ connected to that machine or inspected its files.
 
 ## Environment and inventory
 
+If the dataset is on an rclone Drive mount, follow the staging section below
+before a full inventory. Repeated small DICOM header reads through the mount
+can be slow.
+
 From the project checkout on DGX, run:
 
 ```bash
@@ -53,6 +57,63 @@ Projection data can contain millions of instances and is excluded from the
 segmentation path. Use `--include-projections` only for a complete header
 inventory; it may take much longer. Inventory size is not a download completion
 percentage, since missing instances cannot be counted without an expected list.
+
+## Stage a small pilot from rclone Drive
+
+The DGX mount reported `clara_drive:` at
+`/raid/D13K48009/Clara/new_drive` with filesystem `fuse.rclone`. Use the existing
+local rclone configuration; no token needs to be shared. This script needs the
+same remote configuration and any relevant shared-drive options used by the
+mount. If `clara_drive:` is unavailable in the current account, check
+`rclone listremotes` and the mount's configuration path.
+
+Stop the old inventory with Ctrl+C. From the repository, inspect the source
+and destination, then select three nonempty low-dose image folders:
+
+```bash
+git pull origin main
+rclone lsd clara_drive:LDCT_and_Projection_Data_Chest
+mkdir -p ~/raid/Clara/ldct_local
+findmnt -T ~/raid/Clara/ldct_local -o SOURCE,TARGET,FSTYPE
+df -h ~/raid/Clara/ldct_local
+
+python -u scripts/stage_ldct_rclone.py \
+  --source clara_drive:LDCT_and_Projection_Data_Chest \
+  --destination ~/raid/Clara/ldct_local --series-limit 3
+```
+
+The first run writes `staging_plan.json` with the selected paths, file counts and
+total size. It lists directories and queries selected-folder sizes without
+opening every image header. Folders are selected from recognizable
+`Low Dose Images` names; actual SOP class and volume completeness are checked
+later by the DICOM inventory/conversion. If repeated download wrappers exist,
+point `--source` at a single desired download tree to avoid staging duplicate
+copies. Filename discovery does not prove unique series or independent patients.
+
+Review the plan and repeat with `--copy` to transfer:
+
+```bash
+python -u scripts/stage_ldct_rclone.py \
+  --source clara_drive:LDCT_and_Projection_Data_Chest \
+  --destination ~/raid/Clara/ldct_local --series-limit 3 --copy
+
+python -u scripts/dgx_ldct.py inventory \
+  --root ~/raid/Clara/ldct_local --output ~/raid/Clara/ldct_work
+```
+
+The destination must be outside the Drive mount. The script rejects FUSE
+destinations and checks free space conservatively before copying. It uses
+`rclone copy` with eight transfers and progress statistics every five seconds.
+Transfer percentages/ETA apply to each selected folder, not the full dataset.
+Rerunning uses rclone's size/time/hash comparison to skip identical files;
+there is no guarantee of resuming a partially transferred individual file at
+the exact byte offset. Source files are not modified. Initial copy still
+depends on Drive/network speed, but subsequent header reads and training use
+the staged files. Start with one to three series, then expand as needed.
+
+See [rclone copy](https://rclone.org/commands/rclone_copy/) for comparison and
+copy semantics. The local-backend smoke test covers directory discovery and
+copying; performance and authentication on the DGX Drive remote are unverified.
 
 ## Convert the first available low-dose CT volumes
 
