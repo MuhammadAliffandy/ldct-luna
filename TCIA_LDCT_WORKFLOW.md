@@ -108,6 +108,37 @@ by validation patch PSNR. `--epochs` is the total target count when resuming.
 Restarted sampling is seeded again; resume is not bit-for-bit continuation.
 No GPU training run has been performed by this workspace.
 
+## Different Frame of Reference UIDs
+
+The staged pilot reported different Frame of Reference UIDs for its low/full
+series. Per the [DICOM Frame of Reference module](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.4.html),
+a common UID identifies a spatial reference. Different UIDs must not be
+silently equated. Numeric grid agreement alone does not prove anatomical
+alignment. First rerun only the pairing checks, using already converted data:
+
+```bash
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/prepare_ldct_pairs.py \
+  --work-dir ~/raid/Clara/ldct_work
+```
+
+The script now reports every mismatch together, including `same_grid`, and
+writes full metadata/grid comparisons to `pairing_assessment.json`. For equal
+grids it also exports `pair_qc/*.png`: low/full, checkerboard and absolute-HU
+difference views at several axial planes and central coronal/sagittal planes.
+These sparse previews support review but cannot rule out local misalignment.
+No registration, UID modification or volume resampling is performed.
+
+If acquisition provenance and full-volume correspondence have been reviewed,
+an exact low/full UID pair may be declared with `--reviewed-frame-pair LOW_UID
+FULL_UID --review-note 'description of acquisition/alignment review'`.
+This only permits the frame-UID mismatch for that pair. Patient, study, kernel,
+slice metadata and geometry checks still apply, as does unique target matching.
+Missing frame UIDs remain blocked. The exception and review note are recorded
+in the manifest/assessment. Subsequent default preparation runs require the
+declaration again; copy an accepted manifest if maintaining a reviewed run.
+Do not declare a review merely to clear the error message. A geometric mismatch
+requires separate acquisition/registration work before supervised training.
+
 The existing app's CT preview and prompted SAM-Med3D path remain separate from
 this trainer. This change does not claim a trained denoising checkpoint or a
 deployed denoising UI. Once a reference pair is confirmed and the pilot is run,

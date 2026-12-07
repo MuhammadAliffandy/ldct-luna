@@ -8,7 +8,7 @@ import numpy as np
 import SimpleITK as sitk
 import torch
 
-from scripts.prepare_ldct_pairs import match_reason, prepare
+from scripts.prepare_ldct_pairs import assess_pair, match_reason, prepare
 from scripts.train_ldct_denoising import PatchSampler, ResidualUNet3D, read_pairs
 
 
@@ -30,6 +30,21 @@ class DenoisingTests(unittest.TestCase):
         b.SetOrigin((0.1, 0, 0))
         self.assertIn("GetOrigin", match_reason(low, full, a, b))
 
+    def test_frame_exception_is_pair_specific_and_cannot_skip_other_checks(self):
+        image = sitk.Image([8, 8, 8], sitk.sitkInt16)
+        low, full = self.metadata("low", "low"), {**self.metadata("full", "full"), "frame_of_reference_uid": "frame2"}
+        report = assess_pair(low, full, image, image)
+        self.assertTrue(report["same_grid"])
+        self.assertEqual(len(report["blocking_reasons"]), 1)
+        self.assertIn("frame_of_reference_uid", report["blocking_reasons"][0])
+        self.assertFalse(assess_pair(low, full, image, image, True)["blocking_reasons"])
+        shifted = sitk.Image(image)
+        shifted.SetOrigin((1, 0, 0))
+        report = assess_pair(low, {**full, "kernel": "B70f"}, image, shifted, True)
+        self.assertFalse(report["same_grid"])
+        self.assertTrue(any("kernel" in reason for reason in report["blocking_reasons"]))
+        self.assertTrue(any("GetOrigin" in reason for reason in report["blocking_reasons"]))
+
     def test_preparation_rejects_ambiguous_targets_and_smoke_has_no_validation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -48,11 +63,23 @@ class DenoisingTests(unittest.TestCase):
             self.assertFalse(val)
             with self.assertRaisesRegex(ValueError, "separate train/val"):
                 read_pairs(manifest, smoke=False)
+            rows[1]["frame_of_reference_uid"] = "frame2"
+            (root / "inventory.json").write_text(json.dumps(rows))
+            self.assertFalse(prepare(root))
+            report = json.loads((root / "pairing_assessment.json").read_text())[0]
+            self.assertTrue(report["same_grid"])
+            self.assertTrue(Path(report["qc_file"]).is_file())
+            with self.assertRaisesRegex(ValueError, "review-note"):
+                prepare(root, [("low", "full")])
+            self.assertFalse(prepare(root, [("other", "full")], "Test of a different pair"))
+            accepted = prepare(root, [("low", "full")], "Synthetic fixture: identical volume and acquisition")
+            self.assertTrue(accepted[0]["frame_uid_exception_reviewed"])
             sampler = PatchSampler((12, 8, 8))
             x, y = sampler.sample(train[0], np.random.default_rng(42))
             self.assertEqual(tuple(x.shape), (1, 1, 12, 8, 8))
             self.assertTrue(torch.equal(x, y))
             self.assertAlmostEqual(float(x.min()), -1.0)
+            rows[1]["frame_of_reference_uid"] = "frame1"
             rows.append(self.metadata("full2", "full"))
             sitk.WriteImage(volume, str(images / "full2.nii.gz"))
             (root / "inventory.json").write_text(json.dumps(rows))

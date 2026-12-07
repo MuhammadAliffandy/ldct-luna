@@ -10,30 +10,87 @@ import numpy as np
 import SimpleITK as sitk
 
 
-def match_reason(low, full, image_low, image_full):
+def assess_pair(low, full, image_low, image_full, reviewed_frame_pair=False):
+    issues = []
     if not low.get("patient_id") or low["patient_id"] != full.get("patient_id"):
-        return "different or missing patient ID"
+        issues.append("different or missing patient ID")
     if not low.get("study_uid") or low["study_uid"] != full.get("study_uid"):
-        return "different or missing study UID; acquisition relationship needs review"
+        issues.append("different or missing study UID; acquisition relationship needs review")
+    frame_mismatch = False
     for key in ("frame_of_reference_uid", "kernel", "slice_thickness"):
         if not low.get(key) or not full.get(key):
-            return f"missing {key}; metadata review required"
-        if str(low[key]).strip() != str(full[key]).strip():
-            return f"different {key}"
+            issues.append(f"missing {key}; metadata review required")
+        elif str(low[key]).strip() != str(full[key]).strip():
+            if key == "frame_of_reference_uid":
+                frame_mismatch = True
+            else:
+                issues.append(f"different {key}")
+    geometry = {}
+    same_grid = True
     if image_low.GetSize() != image_full.GetSize():
-        return "different volume size"
+        issues.append("different volume size")
+        same_grid = False
+    geometry["size_xyz"] = {"low": list(image_low.GetSize()), "full": list(image_full.GetSize())}
     for getter in ("GetSpacing", "GetOrigin", "GetDirection"):
-        if not np.allclose(getattr(image_low, getter)(), getattr(image_full, getter)(), rtol=0, atol=1e-4):
-            return f"different {getter}; registration review required"
-    return ""
+        a, b = getattr(image_low, getter)(), getattr(image_full, getter)()
+        geometry[getter] = {"low": list(a), "full": list(b), "max_abs_difference": float(np.max(np.abs(np.asarray(a) - b)))}
+        if not np.allclose(a, b, rtol=0, atol=1e-4):
+            issues.append(f"different {getter}; registration review required")
+            same_grid = False
+    if frame_mismatch and not reviewed_frame_pair:
+        issues.insert(0, "different frame_of_reference_uid; pair-specific acquisition/alignment review required")
+    keys = ("patient_id", "study_uid", "frame_of_reference_uid", "kernel", "slice_thickness", "description")
+    return {"blocking_reasons": issues, "same_grid": same_grid, "geometry": geometry,
+            "frame_uid_mismatch": frame_mismatch,
+            "frame_uid_exception_reviewed": frame_mismatch and reviewed_frame_pair,
+            "metadata_low": {k: low.get(k, "") for k in keys},
+            "metadata_full": {k: full.get(k, "") for k in keys}}
 
 
-def prepare(work):
+def match_reason(low, full, image_low, image_full, reviewed_frame_pair=False):
+    return "; ".join(assess_pair(low, full, image_low, image_full, reviewed_frame_pair)["blocking_reasons"])
+
+
+def export_pair_qc(a, b, target):
+    from PIL import Image, ImageDraw
+
+    low, full = sitk.GetArrayFromImage(a), sitk.GetArrayFromImage(b)
+    planes = [(f"axial Z={z}", low[z], full[z]) for z in np.unique(
+        np.linspace(0, low.shape[0]-1, 5, dtype=int)[1:-1])]
+    y, x = low.shape[1] // 2, low.shape[2] // 2
+    planes.extend([(f"coronal Y={y}", low[:, y, :], full[:, y, :]),
+                   (f"sagittal X={x}", low[:, :, x], full[:, :, x])])
+    canvas = Image.new("RGB", (4 * 256, len(planes) * 290), "black")
+    draw = ImageDraw.Draw(canvas)
+    mae = []
+    for row, (name, p, q) in enumerate(planes):
+        p, q = p.astype(np.float32), q.astype(np.float32)
+        mae.append(float(np.abs(p-q).mean()))
+        window = lambda v: np.rint(np.clip((v + 1000) / 1500, 0, 1) * 255).astype(np.uint8)
+        yy, xx = np.indices(p.shape)
+        checker = (yy // 32 + xx // 32) % 2 == 0
+        panels = [window(p), window(q), np.where(checker, window(p), window(q)),
+                  np.rint(np.clip(np.abs(p-q)/200, 0, 1)*255).astype(np.uint8)]
+        for column, (title, panel) in enumerate(zip(["Low", "Full", "Checkerboard", "Abs diff 0-200 HU"], panels)):
+            tile = Image.fromarray(panel).convert("RGB")
+            tile.thumbnail((256, 256))
+            canvas.paste(tile, (column*256, row*290+30))
+            draw.text((column*256+3, row*290+3), f"{name} {title}", fill="white")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(target)
+    return {"qc_file": str(target), "qc_plane_mean_absolute_difference_hu": float(np.mean(mae)),
+            "qc_note": "Sparse native-index planes; not proof of registration. Review full volumes and acquisition provenance."}
+
+
+def prepare(work, reviewed_frame_pairs=(), review_note=""):
+    reviewed_frame_pairs = set(tuple(pair) for pair in reviewed_frame_pairs)
+    if reviewed_frame_pairs and not review_note.strip():
+        raise ValueError("Supply --review-note documenting acquisition/alignment review for the exact pair")
     inventory = json.loads((work / "inventory.json").read_text())
     images = work / "images"
     lows = [r for r in inventory if r["eligible"] and r["dose_hint"] == "low"]
     fulls = [r for r in inventory if r["eligible"] and r["dose_hint"] == "full"]
-    pairs, review = [], []
+    pairs, review, assessments = [], [], []
     for low in lows:
         low_path = images / f'{low["series_uid"]}.nii.gz'
         if not low_path.exists():
@@ -48,23 +105,40 @@ def prepare(work):
             reason = "full-dose volume not converted"
             if full_path.exists():
                 b = sitk.ReadImage(str(full_path))
-                reason = match_reason(low, full, a, b)
+                reviewed = (low["series_uid"], full["series_uid"]) in reviewed_frame_pairs
+                assessment = assess_pair(low, full, a, b, reviewed)
+                assessment.update(low_uid=low["series_uid"], full_uid=full["series_uid"],
+                                  review_note=review_note if reviewed else "")
+                if assessment["same_grid"]:
+                    target = work / "pair_qc" / f'{low["series_uid"]}__{full["series_uid"]}.png'
+                    assessment.update(export_pair_qc(a, b, target))
+                assessments.append(assessment)
+                reason = "; ".join(assessment["blocking_reasons"])
             if reason:
                 review.append({"low_uid": low["series_uid"], "full_uid": full["series_uid"], "reason": reason})
             else:
-                matches.append((full, full_path))
+                matches.append((full, full_path, assessment["frame_uid_exception_reviewed"]))
         if len(matches) != 1:
             review.append({"low_uid": low["series_uid"], "reason": f"expected one unambiguous matching target; found {len(matches)}"})
             continue
-        full, full_path = matches[0]
+        full, full_path, frame_exception = matches[0]
         split = "val" if int(hashlib.sha256(low["patient_id"].encode()).hexdigest()[:8], 16) % 5 == 0 else "train"
         pairs.append({"patient_id": low["patient_id"], "low_uid": low["series_uid"], "full_uid": full["series_uid"],
-                      "low_image": str(low_path), "full_image": str(full_path), "split": split})
+                      "low_image": str(low_path), "full_image": str(full_path), "split": split,
+                      "frame_uid_exception_reviewed": frame_exception,
+                      "review_note": review_note if frame_exception else ""})
     with (work / "denoising_pairs.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["patient_id", "low_uid", "full_uid", "low_image", "full_image", "split"])
+        writer = csv.DictWriter(handle, fieldnames=["patient_id", "low_uid", "full_uid", "low_image", "full_image", "split",
+                                                   "frame_uid_exception_reviewed", "review_note"])
         writer.writeheader()
         writer.writerows(pairs)
     (work / "pairing_review.json").write_text(json.dumps(review, indent=2))
+    (work / "pairing_assessment.json").write_text(json.dumps(assessments, indent=2))
+    print("Pair diagnostics:")
+    for item in assessments:
+        print(json.dumps({key: item[key] for key in ("low_uid", "full_uid", "same_grid", "blocking_reasons")}, indent=2))
+        if item.get("qc_file"):
+            print(f'Pair preview: {item["qc_file"]}')
     summary = {"matched_pairs": len(pairs), "patients": len({r["patient_id"] for r in pairs}),
                "train_pairs": sum(r["split"] == "train" for r in pairs), "val_pairs": sum(r["split"] == "val" for r in pairs),
                "review_items": len(review), "manifest": str(work / "denoising_pairs.csv"),
@@ -78,6 +152,9 @@ def prepare(work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, default=Path("~/raid/Clara/ldct_work"))
+    parser.add_argument("--reviewed-frame-pair", nargs=2, action="append", default=[], metavar=("LOW_UID", "FULL_UID"),
+                        help="Exact pair whose different frame UIDs have been reviewed; other checks remain mandatory")
+    parser.add_argument("--review-note", default="")
     args = parser.parse_args()
-    if not prepare(args.work_dir.expanduser().resolve()):
+    if not prepare(args.work_dir.expanduser().resolve(), args.reviewed_frame_pair, args.review_note):
         raise SystemExit("No verified candidate pair. Read pairing_review.json; do not start paired training.")
