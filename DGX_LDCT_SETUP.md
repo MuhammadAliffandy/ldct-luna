@@ -1,5 +1,10 @@
 # LDCT on DGX H100
 
+The dataset-aligned primary training route is now
+[TCIA paired 3D denoising](TCIA_LDCT_WORKFLOW.md). Use that workflow for the
+current unmasked TCIA pilot. The segmentation sections below are optional and
+require reviewed masks; they do not establish that TCIA provides nodule masks.
+
 This is the primary workflow for the TCIA LDCT dataset on DGX. The LUNA16
 Colab notebook remains a separate pilot. The source path below is transcribed
 from the terminal screenshot and must be verified on DGX; this setup has not

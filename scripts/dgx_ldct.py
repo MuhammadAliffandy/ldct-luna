@@ -46,7 +46,7 @@ def inventory(args):
     tags = ["SeriesInstanceUID", "StudyInstanceUID", "PatientID", "Modality",
             "SOPClassUID", "SOPInstanceUID", "SeriesDescription", "ImageType",
             "Rows", "Columns", "NumberOfFrames", "ConvolutionKernel",
-            "SliceThickness", "ImagePositionPatient", "ImageOrientationPatient"]
+            "SliceThickness", "ImagePositionPatient", "ImageOrientationPatient", "FrameOfReferenceUID"]
     def walk_error(error):
         errors.append({"path": str(error.filename), "error": str(error)})
 
@@ -88,6 +88,7 @@ def inventory(args):
             row = series.setdefault(uid, {
                 "series_uid": uid, "patient_id": str(ds.get("PatientID", "")),
                 "study_uid": str(ds.get("StudyInstanceUID", "")),
+                "frame_of_reference_uid": str(ds.get("FrameOfReferenceUID", "")),
                 "description": description, "sop_class_uid": sop,
                 "modality": str(ds.get("Modality", "")), "kernel": str(ds.get("ConvolutionKernel", "")),
                 "slice_thickness": str(ds.get("SliceThickness", "")),

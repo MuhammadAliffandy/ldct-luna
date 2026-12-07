@@ -1,5 +1,9 @@
 # SAM-Med3D 3D DICOM path
 
+For the current TCIA data without verified voxel masks, the primary training
+experiment is [paired 3D denoising](TCIA_LDCT_WORKFLOW.md). SAM-Med3D remains an
+optional segmentation route once prompts and reviewed target masks are available.
+
 The app keeps the existing 2D Mod-Seg-SE2 classifier/segmenter and adds a
 separate SAM-Med3D path for promptable segmentation of a complete 3D CT volume.
 SAM-Med3D does not provide the project's 2D classification output.
