@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import pydicom
@@ -15,6 +16,13 @@ import pydicom
 CT_STORAGE = "1.2.840.10008.5.1.4.1.1.2"
 CT_ENHANCED = "1.2.840.10008.5.1.4.1.1.2.1"
 DEFAULT_ROOT = "~/raid/Clara/new_drive/LDCT_and_Projection_Data_Chest"
+
+
+def is_projection_directory(name):
+    normalized = re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
+    return normalized in {"projection", "projections"} or bool(
+        re.search(r"\b(?:low|full) dose projections?\b", normalized)
+    )
 
 
 def write_csv(path, rows, fields):
@@ -33,15 +41,22 @@ def inventory(args):
         raise SystemExit("Choose an output directory outside the source dataset.")
     out.mkdir(parents=True, exist_ok=True)
     series, labels, errors = {}, [], []
-    processed = skipped = duplicate = 0
+    processed = duplicate = directories = non_dicom = 0
+    skipped_paths, symlink_paths = [], []
     tags = ["SeriesInstanceUID", "StudyInstanceUID", "PatientID", "Modality",
             "SOPClassUID", "SOPInstanceUID", "SeriesDescription", "ImageType",
             "Rows", "Columns", "NumberOfFrames", "ConvolutionKernel",
             "SliceThickness", "ImagePositionPatient", "ImageOrientationPatient"]
-    for directory, dirs, files in os.walk(root):
+    def walk_error(error):
+        errors.append({"path": str(error.filename), "error": str(error)})
+
+    for directory, dirs, files in os.walk(root, onerror=walk_error):
+        directories += 1
+        symlink_paths.extend(str(Path(directory) / d) for d in dirs
+                             if (Path(directory) / d).is_symlink())
         if not args.include_projections:
-            removed = [d for d in dirs if "projection" in d.lower()]
-            skipped += len(removed)
+            removed = [d for d in dirs if is_projection_directory(d)]
+            skipped_paths.extend(str(Path(directory) / d) for d in removed)
             dirs[:] = [d for d in dirs if d not in removed]
         for name in files:
             path = Path(directory) / name
@@ -54,6 +69,7 @@ def inventory(args):
             try:
                 ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=tags)
             except pydicom.errors.InvalidDicomError:
+                non_dicom += 1
                 continue
             except Exception as error:
                 errors.append({"path": str(path), "error": str(error)})
@@ -107,12 +123,21 @@ def inventory(args):
     write_csv(out / "series.csv", rows, fields)
     (out / "label_candidates.txt").write_text("\n".join(sorted(set(labels))) + "\n")
     (out / "read_errors.json").write_text(json.dumps(errors, indent=2))
+    (out / "skipped_projection_directories.txt").write_text("\n".join(skipped_paths))
+    (out / "symlink_directories.txt").write_text("\n".join(symlink_paths))
     print(json.dumps({"source": str(root), "series": len(rows),
+                      "directories_scanned": directories, "files_checked": processed,
+                      "non_dicom_files": non_dicom,
                       "eligible_ct": sum(r["eligible"] for r in rows),
                       "unique_dicom_gib": round(sum(r["bytes"] for r in rows) / 1024**3, 2),
-                      "duplicate_instances_skipped": duplicate, "projection_directories_skipped": skipped,
+                      "duplicate_instances_skipped": duplicate, "projection_directories_skipped": len(skipped_paths),
+                      "symlink_directories_not_followed": len(symlink_paths),
                       "label_candidates_unverified": len(set(labels)), "read_errors": len(errors),
                       "output": str(out)}, indent=2))
+    if not rows:
+        print("No DICOM series found. Check files_checked, read_errors.json, "
+              "skipped_projection_directories.txt and symlink_directories.txt. "
+              "This does not establish that the dataset is empty.", file=sys.stderr)
 
 
 def convert(args):

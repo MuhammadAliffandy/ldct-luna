@@ -31,8 +31,10 @@ python -u scripts/dgx_ldct.py inventory \
 mount, stage the selected reconstructed image series on local DGX storage
 before sustained training. Keep the output outside the source dataset.
 
-The inventory reads headers without pixels, skips subdirectories named with
-`projection` by default, and writes:
+The inventory reads headers without pixels and skips explicit projection-series
+folders such as `1-Low Dose Projections-81735`, `Full Dose Projections`, or
+`projections`. Collection wrapper folders such as
+`LDCT-and-Projection-data_v07_20260520_Chest` are traversed normally. It writes:
 
 - `series.csv`: available series, patient, dose hints, kernel, slice counts,
   and size of unique DICOM instances scanned. Dose hints come from descriptions
@@ -41,6 +43,11 @@ The inventory reads headers without pixels, skips subdirectories named with
 - `label_candidates.txt`: filename matches and DICOM SEG files requiring review.
   A filename match does not establish that a mask exists or matches a CT.
 - `read_errors.json`: inaccessible or unreadable files.
+- `skipped_projection_directories.txt`: exact paths excluded by the filter.
+- `symlink_directories.txt`: directory symlinks, which are not followed.
+
+If `series` is zero, check `files_checked` and these diagnostic files before
+concluding the data is absent. `read_errors` includes directory traversal errors.
 
 Projection data can contain millions of instances and is excluded from the
 segmentation path. Use `--include-projections` only for a complete header
