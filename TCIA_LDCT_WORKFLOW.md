@@ -143,3 +143,42 @@ The existing app's CT preview and prompted SAM-Med3D path remain separate from
 this trainer. This change does not claim a trained denoising checkpoint or a
 deployed denoising UI. Once a reference pair is confirmed and the pilot is run,
 evaluate full-volume predictions before integrating a denoiser into the app.
+
+## Inspect the trained denoising result
+
+The DGX-reported smoke run completed 10 epochs with epoch-10 mean training
+patch MAE about 58.61 HU. Training uses random patches; comparisons between
+epoch means do not establish improvement on fixed voxels or unseen patients.
+Run the trained model on the converted case, then compute input and output
+errors against the same reference voxels:
+
+```bash
+git pull origin main
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/infer_ldct_denoising.py \
+  --work-dir ~/raid/Clara/ldct_work
+```
+
+By default this selects the only pair in `denoising_pairs.csv` and the smoke
+run's `latest.pth`. With multiple pairs, pass `--low-uid`; for another model
+pass `--checkpoint`. Native-grid geometry is checked again. Inference uses
+overlapping 64x128x128 patches and Hann-weighted averaging, with per-patch
+progress/ETA. Source HU outside the trained [-1000,1000] window is retained
+unchanged in the output. This policy is explicit in the report; the model has
+not learned to recover intensities outside that window.
+
+Outputs under `ldct_work/results/LOW_SERIES_UID/`:
+
+- `denoised.nii.gz`: float32 HU output, with source spatial geometry.
+- `comparison.png`: LDCT, prediction, full-dose reference and absolute error
+  on three axial planes, for qualitative review.
+- `metrics.json`: input and output full-volume MAE/PSNR, computed on identical
+  native-grid voxels clipped to [-1000,1000] HU (PSNR range 2000 HU).
+
+All-voxel metrics include air/background, and the full-dose reference retains
+noise. Sparse previews cannot establish preservation of every small structure.
+A positive `mae_reduction_hu` indicates lower error in this defined window on
+this case. It does not establish clinical quality or held-out performance;
+the smoke checkpoint was trained on this patient. The local tests cover
+identity/known-offset inference, border coverage, padding and metric math.
+The trained DGX checkpoint and GPU inference outputs have not been inspected
+by this workspace.
