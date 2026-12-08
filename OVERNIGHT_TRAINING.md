@@ -30,6 +30,39 @@ if needed. That executable's environment is not used as the Python interpreter.
 - Previous pair-specific reviews remain bound to file hashes and metadata.
   C002's original limited review note is retained, without upgrading its scope.
 
+## Use the existing Drive mount
+
+An absolute `--source` reads the mounted directory without starting rclone CLI
+commands or asking for credentials. Only reconstructed low-dose images and
+full-dose image siblings are copied; projection folders are skipped. The mount
+itself still needs its existing Google Drive connection and may encounter the
+same API quota. Copy progress reports bytes and percent for each selected folder.
+Unchanged files are reused by size and timestamp; interrupted files have a
+`.ldct-partial` suffix and are replaced on rerun. Source counts and bytes must
+match the completed local series before conversion and pairing. This is not a
+checksum or proof that the Drive source contains every original TCIA instance.
+The runner first lists candidates, then copies low/full sibling groups together
+so that acquisition can retain usable candidate pairs when its budget expires.
+
+For a bounded acquisition attempt followed by training on the usable local data:
+
+```bash
+cd ~/raid/Clara/ldct-luna
+git pull origin main
+bash scripts/start_ldct_overnight.sh \
+  --source "$HOME/raid/Clara/new_drive/LDCT_and_Projection_Data_Chest/DICOM_NBIA" \
+  --patients 20 --acquisition-hours 0.25 --hours 4 --epochs 100 --steps 200
+```
+
+Acquisition has a 15-minute budget, then the runner prepares local copies and
+trains automatically. Twenty is a target, not a guaranteed accepted count.
+Inspect `matched_patient_ids` and `validation_patients` in status.json. Existing
+run directories and checkpoints are retained; a changed cohort starts fresh
+weights. The new run can contain fewer patients if transfers or pairing fail.
+Use `tail -F ~/raid/Clara/ldct_work/overnight_latest/runner.log` for the overall
+phase, `stage_low.log` / `stage_full.log` for transfer progress, and `training.log`
+once training starts. The four-hour budget is a ceiling, not a requested minimum.
+
 ## Unattended treatment of different Frame of Reference UIDs
 
 Human review is not fabricated. The runner explicitly enables a separate

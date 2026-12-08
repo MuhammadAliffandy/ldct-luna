@@ -103,6 +103,17 @@ class OvernightTests(unittest.TestCase):
             self.assertNotIn("--smoke-test", training)
             inference = next(command for name, command in calls if name == "inference")
             self.assertNotEqual(inference[inference.index("--low-uid")+1], "C002low")
+            calls.clear()
+            args.source = str(root / "mount")
+            run = root / "mounted_run"
+            args.run_dir = run
+            with patch("scripts.run_ldct_overnight.keep_complete_copies", return_value={}), \
+                    patch("scripts.run_ldct_overnight.idle_gpu", return_value="0"):
+                FixtureRun(args).pipeline()
+            self.assertNotIn("--copy", next(command for name, command in calls if name == "stage_low"))
+            full = next(command for name, command in calls if name == "stage_full")
+            self.assertIn("--copy", full)
+            self.assertIn("--include-low", full)
 
     def test_next_morning_uses_jakarta_time(self):
         early = datetime(2026, 12, 8, 0, 30, tzinfo=WIB)

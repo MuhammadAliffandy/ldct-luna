@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from split_ldct_patients import split_manifest
+from stage_ldct_rclone import local_source
 
 WIB = ZoneInfo("Asia/Jakarta")
 
@@ -184,9 +185,11 @@ class NightRun:
         acquisition_deadline = min(args.stop_at-1800, time.time()+args.acquisition_hours*3600)
         self.step("archive_reviews", self.command("prepare_ldct_pairs.py", "--work-dir", work, "--archive-reviews-only"), acquisition_deadline)
         if shutil.disk_usage(local).free >= 30*1024**3:
+            mounted = local_source(args.source)
             self.step("stage_low", self.command("stage_ldct_rclone.py", "--source", args.source, "--destination", local,
-                       "--patient-limit", args.patients, "--copy"), acquisition_deadline, attempts=2)
-            self.step("stage_full", self.command("stage_ldct_counterparts.py", "--local-root", local, "--copy"), acquisition_deadline, attempts=2)
+                       "--patient-limit", args.patients, *([] if mounted else ["--copy"])), acquisition_deadline, attempts=2)
+            self.step("stage_full", self.command("stage_ldct_counterparts.py", "--local-root", local, "--copy",
+                       *(["--include-low"] if mounted else [])), acquisition_deadline, attempts=2)
         else:
             self.update("running", acquisition_warning="Less than 30 GiB free; using existing local data")
         preparation_deadline = min(args.stop_at-900, time.time()+1800)
@@ -304,7 +307,8 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, default=Path("~/raid/Clara/ldct_work"))
     parser.add_argument("--local-root", type=Path, default=Path("~/raid/Clara/ldct_local"))
-    parser.add_argument("--source", default="clara_drive:LDCT_and_Projection_Data_Chest/DICOM_NBIA")
+    parser.add_argument("--source", default="clara_drive:LDCT_and_Projection_Data_Chest/DICOM_NBIA",
+                        help="Rclone remote or absolute path to the existing Drive mount")
     parser.add_argument("--patients", type=int, default=20)
     parser.add_argument("--acquisition-hours", type=float, default=2)
     parser.add_argument("--until", help="ISO timestamp with timezone; default next 08:00 Asia/Jakarta")

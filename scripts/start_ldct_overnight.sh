@@ -18,6 +18,13 @@ for ((index=0; index<${#arguments[@]}; index++)); do
         resolved="$("$ldct_python" -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve(strict=True))' "$existing")"
         arguments[$index]="--existing-manifest=$resolved"
         needs_rclone=0
+    elif [[ "${arguments[$index]}" == "--source" ]]; then
+        next=$((index+1))
+        if [[ "${arguments[$next]}" == /* || "${arguments[$next]}" == '~/'* || "${arguments[$next]}" == ./* || "${arguments[$next]}" == ../* ]]; then
+            needs_rclone=0
+        fi
+    elif [[ "${arguments[$index]}" == --source=/* || "${arguments[$index]}" == '--source=~/'* || "${arguments[$index]}" == --source=./* || "${arguments[$index]}" == --source=../* ]]; then
+        needs_rclone=0
     fi
 done
 "$ldct_python" -I -c 'import platform, torch, SimpleITK, numpy; from PIL import Image; assert platform.python_implementation() == "CPython"; assert torch.cuda.is_available(); assert torch.cuda.is_bf16_supported(); print("Preflight: CPython and CUDA BF16 ready")'

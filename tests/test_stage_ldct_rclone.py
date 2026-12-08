@@ -10,9 +10,68 @@ import unittest
 from unittest.mock import patch
 
 from scripts import stage_ldct_rclone as stage
+from scripts import stage_ldct_counterparts as counterparts
 
 
 class StagingTests(unittest.TestCase):
+    def test_mount_copy_and_counterparts_work_without_rclone(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source, destination = base / "mount", base / "local"
+            for patient in ("C001", "C002", "C003"):
+                for series in ("1-Low Dose Images-A", "2-Low Dose Images-B", "1-Full Dose Images-C", "1-Low Dose Projections-D"):
+                    folder = source / "LDCT-and-Projection-data" / patient / "study" / series
+                    folder.mkdir(parents=True)
+                    (folder / "sample.dcm").write_bytes(b"fixture")
+            def filesystem_only(command, **kwargs):
+                self.assertEqual(command[0], "findmnt")
+                return subprocess.CompletedProcess(command, 0, stdout="xfs\n", stderr="")
+            arguments = ["stage", "--source", str(source), "--destination", str(destination),
+                         "--patient-limit", "2"]
+            with patch.object(sys, "argv", arguments), patch.object(stage.shutil, "which", return_value=None), \
+                    patch.object(stage.subprocess, "run", side_effect=filesystem_only), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage.main()
+                self.assertFalse(list(destination.rglob("sample.dcm")))
+                with patch.object(sys, "argv", ["counterparts", "--local-root", str(destination), "--copy", "--include-low"]):
+                    counterparts.main()
+                    mtimes = {p: p.stat().st_mtime_ns for p in destination.rglob("sample.dcm")}
+                    counterparts.main()
+            self.assertEqual(len(mtimes), 4)
+            self.assertTrue(all(p.stat().st_mtime_ns == stamp for p, stamp in mtimes.items()))
+            self.assertFalse(any("Projections" in str(p) for p in mtimes))
+            self.assertFalse(any("C003" in str(p) for p in mtimes))
+            self.assertEqual(len(list(source.rglob("sample.dcm"))), 12)
+            plan = json.loads((destination / "staging_plan.json").read_text())
+            self.assertEqual([s["patient_folder_hint"] for s in plan["series"]], ["C001", "C002"])
+
+    def test_mount_rerun_replaces_partial_and_retains_previous_plan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source, destination = base / "mount", base / "local"
+            folder = source / "C002" / "1-Low Dose Images-A"
+            folder.mkdir(parents=True)
+            (folder / "sample.dcm").write_bytes(b"fixture")
+            target = destination / folder.relative_to(source)
+            target.mkdir(parents=True)
+            (target / "sample.dcm.ldct-partial").write_bytes(b"fi")
+            prior = {"destination": str(destination / "C001/old"), "source": "fixture:old", "files": 1, "bytes": 7}
+            (destination / "staging_plan.json").write_text(json.dumps({"series": [prior]}))
+            with patch.object(sys, "argv", ["stage", "--source", str(source), "--destination", str(destination), "--copy"]), \
+                    patch.object(stage.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="xfs\n")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage.main()
+            self.assertEqual((target / "sample.dcm").read_bytes(), b"fixture")
+            self.assertFalse((target / "sample.dcm.ldct-partial").exists())
+            self.assertEqual(len(json.loads((destination / "staging_plan.json").read_text())["series"]), 2)
+
+    def test_mount_rejects_overlapping_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            with patch.object(sys, "argv", ["stage", "--source", str(source), "--destination", str(source / "output")]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                stage.main()
+
     @unittest.skipUnless(shutil.which("rclone"), "rclone not installed")
     def test_patient_limit_selects_unique_folder_patients(self):
         with tempfile.TemporaryDirectory() as temporary:
