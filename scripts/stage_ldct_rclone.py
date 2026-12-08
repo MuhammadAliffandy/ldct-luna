@@ -43,11 +43,77 @@ def source_json(operation, source, *flags):
     raise ValueError(f"Unsupported filesystem operation: {operation}")
 
 
+def atomic_json(path, value):
+    temporary = path.with_suffix(".partial.json")
+    temporary.write_text(json.dumps(value, indent=2))
+    temporary.replace(path)
+
+
+def read_candidate(operation, source, callback, errors):
+    for attempt in range(2):
+        try:
+            return callback()
+        except (OSError, subprocess.SubprocessError) as error:
+            if attempt == 0:
+                print(f"Retrying {operation}: {source}: {error}", flush=True)
+                time.sleep(1)
+                continue
+            errors.append({"operation": operation, "source": source, "error": str(error),
+                           "errno": getattr(error, "errno", None), "attempts": 2})
+            print(f"WARNING: skipped unreadable {operation}: {source}: {error}", flush=True)
+    return None
+
+
+def folder_details(source):
+    name = PurePosixPath(source).name
+    dose = image_dose(name)
+    if dose:
+        return {"dose_hint": dose, "classification": "folder name"}
+    uid_match = re.fullmatch(r"(?:CT_)?(\d+(?:\.\d+)+)", name)
+    if not local_source(source) or not uid_match:
+        return {}
+    import pydicom
+    tags = ["PatientID", "StudyInstanceUID", "SeriesInstanceUID", "SOPClassUID",
+            "Modality", "SeriesDescription", "ImageType", "Rows", "Columns"]
+    samples = []
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() not in {
+                    ".json", ".csv", ".txt", ".log", ".zip", ".png", ".jpg", ".part", ".ldct-partial"}:
+                samples.append(Path(entry.path))
+                if len(samples) == 3:
+                    break
+    for path in samples:
+        try:
+            ds = pydicom.dcmread(path, stop_before_pixels=True, specific_tags=tags)
+        except (pydicom.errors.InvalidDicomError, ValueError, EOFError):
+            continue
+        description = str(ds.get("SeriesDescription", ""))
+        image_type = "\\".join(ds.get("ImageType", [])).upper()
+        if (str(ds.get("Modality", "")) != "CT" or str(ds.get("SOPClassUID", "")) not in {
+                "1.2.840.10008.5.1.4.1.1.2", "1.2.840.10008.5.1.4.1.1.2.1"}
+                or "projection" in description.lower() or any(s in image_type for s in ("LOCALIZER", "SCOUT"))
+                or int(ds.get("Rows", 0)) < 2 or int(ds.get("Columns", 0)) < 2):
+            return {"rejected": "Header sample is not a reconstructed diagnostic CT image"}
+        patient = str(ds.get("PatientID", "")).upper()
+        study, uid = str(ds.get("StudyInstanceUID", "")), str(ds.get("SeriesInstanceUID", ""))
+        hints = {p.upper() for p in Path(source).parts if re.fullmatch(r"C\d{3}", p, re.I)}
+        parent = PurePosixPath(source).parent.name
+        if (uid != uid_match.group(1) or not study or not re.fullmatch(r"C\d{3}", patient)
+                or (hints and hints != {patient})
+                or (re.fullmatch(r"\d+(?:\.\d+)+", parent) and parent != study)):
+            return {"rejected": "Header patient/study/series does not agree with the UID folder layout"}
+        return {"dose_hint": image_dose(description), "classification": "DICOM header sample",
+                "patient_id": patient, "study_uid": study, "series_uid": uid,
+                "description": description, "header_file": str(path)}
+    return {"rejected": "No readable DICOM header in the sampled files"} if samples else {}
+
+
 def copy_source(source, destination, expected_bytes):
     if not local_source(source):
         subprocess.run(["rclone", "copy", source, str(destination), "--transfers", "8",
                         "--checkers", "8", "--progress", "--stats", "5s"], check=True)
-        return
+        return True
     root, destination = Path(source).expanduser(), Path(destination)
     completed = reused = 0
     last = 0
@@ -80,6 +146,7 @@ def copy_source(source, destination, expected_bytes):
     if completed != expected_bytes:
         raise ValueError(f"Source listing changed: expected {expected_bytes} bytes, read/reused {completed}")
     print(f"Folder complete: 100% | {completed/1024**3:.3f} GiB; {reused} unchanged files reused", flush=True)
+    return True
 
 
 def remote_join(root, relative):
@@ -143,57 +210,98 @@ def main():
     selected_patients = set()
     limit = args.patient_limit or args.series_limit
     visited = 0
+    errors, rejected = [], []
+    def snapshot():
+        atomic_json(destination / "discovery_status.json", {
+            "source": args.source, "directories_listed": visited, "selected_count": len(selected),
+            "target": limit, "target_reached": len(selected) >= limit,
+            "pending_directories": len(queue), "directory_limit_reached": bool(queue and visited >= args.max_directories),
+            "scan_complete_without_errors": not queue and not errors,
+            "series": selected, "errors": errors, "rejected_candidates": rejected})
+    snapshot()
     while queue and len(selected) < limit and visited < args.max_directories:
         relative = queue.popleft()
         current = args.source if not relative else remote_join(args.source, relative)
         visited += 1
         print(f"Listing directory {visited}: {relative or '.'}", flush=True)
-        dose = image_dose(PurePosixPath(relative).name)
+        details = read_candidate("classify", current, lambda: folder_details(current), errors)
+        if details is None:
+            snapshot()
+            continue
+        if details.get("rejected"):
+            rejected.append({"source": current, "reason": details["rejected"]})
+            snapshot()
+            continue
+        dose = details.get("dose_hint")
+        if details.get("classification") == "DICOM header sample" and not dose:
+            rejected.append({"source": current, "reason": "CT header has no recognized low/full-dose image description",
+                             "description": details.get("description", "")})
+            snapshot()
+            continue
         if dose and (args.dose == "all" or dose == args.dose):
-            patient = next((part.upper() for part in PurePosixPath(relative).parts if re.fullmatch(r"C\d{3}", part, re.I)), None)
+            patient = details.get("patient_id") or next((part.upper() for part in PurePosixPath(relative).parts if re.fullmatch(r"C\d{3}", part, re.I)), None)
             if args.patient_limit and (not patient or patient in selected_patients):
                 continue
-            size = source_json("size", current, "--json")
+            size = read_candidate("size", current, lambda: source_json("size", current, "--json"), errors)
+            if size is None:
+                snapshot()
+                continue
             if size["count"] and size["bytes"]:
                 selected.append({"relative_path": relative, "source": current,
                                  "destination": str(destination / relative), "dose_hint": dose,
                                  "files": size["count"], "bytes": size["bytes"]})
                 selected[-1]["patient_folder_hint"] = patient
+                selected[-1]["classification_metadata"] = details
                 selected_patients.add(patient)
                 print(f'Selected {len(selected)}/{limit}: {relative} ({size["bytes"]/1024**3:.2f} GiB)', flush=True)
+                snapshot()
             continue
         if dose:
             continue
-        children = source_json("lsjson", current, "--dirs-only")
+        children = read_candidate("list", current, lambda: source_json("lsjson", current, "--dirs-only"), errors)
+        if children is None:
+            snapshot()
+            continue
         for child in sorted(children, key=lambda item: item["Name"], reverse=True):
             if child.get("IsDir") and not is_projection(child["Name"]):
                 if child["Name"] in {".", ".."} or "/" in child["Name"]:
                     raise ValueError(f'Unexpected directory name: {child["Name"]!r}')
                 path = str(PurePosixPath(relative) / child["Name"])
                 queue.appendleft(path)
+        if visited % 20 == 0:
+            snapshot()
+    snapshot()
     if not selected:
-        raise SystemExit("No matching nonempty '*Low Dose Images*' folders found. Check source, dose and directory names; no image pixels were downloaded.")
+        raise SystemExit("No matching nonempty CT image candidates found. Inspect discovery_status.json for read errors/rejected headers; this does not establish that the source dataset is empty.")
     plan = {"source": args.source, "filesystem": fs_type, "directories_listed": visited,
-            "planned_bytes": sum(s["bytes"] for s in selected), "series": selected}
+            "planned_bytes": sum(s["bytes"] for s in selected), "series": selected, "discovery_errors": list(errors)}
     if mounted and (destination / "staging_plan.json").exists():
         previous = json.loads((destination / "staging_plan.json").read_text()).get("series", [])
         merged = {item["destination"]: item for item in previous}
         merged.update({item["destination"]: item for item in selected})
         plan["series"] = list(merged.values())
-    temporary_plan = destination / "staging_plan.partial.json"
-    temporary_plan.write_text(json.dumps(plan, indent=2))
-    temporary_plan.replace(destination / "staging_plan.json")
+    atomic_json(destination / "staging_plan.json", plan)
     print(f'Plan: {len(selected)} folders; total={plan["planned_bytes"]/1024**3:.2f} GiB', flush=True)
+    print(f"Discovery read errors: {len(errors)}; see discovery_status.json. Source completeness is unverified.", flush=True)
     if not args.copy:
         print("Plan only. Review staging_plan.json, then repeat with --copy.")
         return
     required = int(plan["planned_bytes"] * 1.1) + 1024**3
     if shutil.disk_usage(destination).free < required:
         raise SystemExit(f"Not enough destination space: conservative requirement {required/1024**3:.2f} GiB. This check includes the full selected set even on a rerun.")
+    copy_failures = 0
+    transfer_start = len(errors)
     for index, item in enumerate(selected, 1):
         print(f'Transferring selected folder {index}/{len(selected)}: {item["relative_path"]}', flush=True)
-        copy_source(item["source"], item["destination"], item["bytes"])
-    print(f"Staging finished. Run the DICOM inventory with --root {destination}")
+        outcome = read_candidate("copy", item["source"],
+                                 lambda: copy_source(item["source"], item["destination"], item["bytes"]), errors)
+        if outcome is None:
+            copy_failures += 1
+            snapshot()
+    atomic_json(destination / "staging_plan.json", {**plan, "transfer_errors": errors[transfer_start:]})
+    print(f"Copy attempts finished: {len(selected)-copy_failures}/{len(selected)} folders completed. Run inventory with --root {destination}")
+    if copy_failures:
+        raise SystemExit("Some source folders could not be copied. Inspect discovery_status.json; incomplete local series must remain excluded.")
 
 
 if __name__ == "__main__":

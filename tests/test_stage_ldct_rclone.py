@@ -9,11 +9,131 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+
 from scripts import stage_ldct_rclone as stage
 from scripts import stage_ldct_counterparts as counterparts
 
 
 class StagingTests(unittest.TestCase):
+    def uid_series(self, root, patient, study, description):
+        uid = generate_uid()
+        folder = root / patient / study / ("CT_" + uid)
+        folder.mkdir(parents=True)
+        for index in range(2):
+            meta = FileMetaDataset()
+            meta.TransferSyntaxUID = ExplicitVRLittleEndian
+            meta.MediaStorageSOPClassUID = CTImageStorage
+            meta.MediaStorageSOPInstanceUID = generate_uid()
+            path = folder / f"{index}.dcm"
+            ds = FileDataset(str(path), {}, file_meta=meta, preamble=b"\0"*128)
+            ds.SOPClassUID = CTImageStorage
+            ds.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+            ds.PatientID, ds.StudyInstanceUID, ds.SeriesInstanceUID = patient, study, uid
+            ds.Modality, ds.SeriesDescription = "CT", description
+            ds.Rows = ds.Columns = 16
+            ds.BitsAllocated = ds.BitsStored = 16
+            ds.HighBit, ds.PixelRepresentation = 15, 1
+            ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+            ds.PixelData = b"\0"*512
+            ds.save_as(path, enforce_file_format=True)
+        return folder
+
+    def test_uid_headers_find_pairs_and_directory_error_preserves_other_candidates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source, destination = base / "mount", base / "local"
+            for patient in ("C073", "C075"):
+                study = generate_uid()
+                self.uid_series(source, patient, study, "Low Dose Images")
+                self.uid_series(source, patient, study, "Full Dose Images")
+                self.uid_series(source, patient, study, "Low Dose Projections")
+            bad = self.uid_series(source, "C074", generate_uid(), "Low Dose Images")
+            original_scandir = stage.os.scandir
+            failures = []
+            def scandir(path):
+                if Path(path).resolve() == bad.resolve():
+                    failures.append(path)
+                    raise OSError(5, "Input/output error", str(path))
+                return original_scandir(path)
+            def filesystem_only(command, **kwargs):
+                self.assertEqual(command[0], "findmnt")
+                return subprocess.CompletedProcess(command, 0, stdout="ext4\n")
+            with patch.object(sys, "argv", ["stage", "--source", str(source), "--destination", str(destination), "--patient-limit", "3"]), \
+                    patch.object(stage.os, "scandir", side_effect=scandir), \
+                    patch.object(stage.time, "sleep"), patch.object(stage.subprocess, "run", side_effect=filesystem_only), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage.main()
+                with patch.object(sys, "argv", ["counterparts", "--local-root", str(destination), "--include-low", "--copy"]):
+                    counterparts.main()
+            plan = json.loads((destination / "staging_plan.json").read_text())
+            self.assertEqual({s["patient_folder_hint"] for s in plan["series"]}, {"C073", "C075"})
+            self.assertTrue(all(s["classification_metadata"]["classification"] == "DICOM header sample" for s in plan["series"]))
+            self.assertEqual(len(failures), 2)
+            status = json.loads((destination / "discovery_status.json").read_text())
+            self.assertFalse(status["scan_complete_without_errors"])
+            self.assertEqual(status["selected_count"], 2)
+            self.assertEqual(status["errors"][0]["errno"], 5)
+            self.assertEqual(len(list(destination.rglob("*.dcm"))), 8)
+            self.assertTrue(any("not a reconstructed" in r["reason"] for r in status["rejected_candidates"]))
+
+    def test_root_read_failure_reports_error_and_does_not_replace_existing_plan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source, destination = base / "mount", base / "local"
+            source.mkdir(); destination.mkdir()
+            original = '{"source":"prior:dataset","series":[]}'
+            (destination / "staging_plan.json").write_text(original)
+            with patch.object(sys, "argv", ["stage", "--source", str(source), "--destination", str(destination)]), \
+                    patch.object(stage.os, "scandir", side_effect=OSError(5, "Input/output error")), \
+                    patch.object(stage.time, "sleep"), \
+                    patch.object(stage.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="ext4\n")), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                stage.main()
+            self.assertEqual((destination / "staging_plan.json").read_text(), original)
+            status = json.loads((destination / "discovery_status.json").read_text())
+            self.assertFalse(status["scan_complete_without_errors"])
+            self.assertEqual(status["errors"][0]["operation"], "list")
+
+    def test_uid_header_folder_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            folder = self.uid_series(source, "C001", generate_uid(), "Low Dose Images")
+            moved = folder.with_name("CT_" + generate_uid())
+            folder.rename(moved)
+            self.assertIn("does not agree", stage.folder_details(str(moved))["rejected"])
+
+    def test_failed_copy_is_reported_and_other_pairs_are_still_copied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source, destination = base / "mount", base / "local"
+            bad = None
+            for patient in ("C001", "C002"):
+                study = generate_uid()
+                low = self.uid_series(source, patient, study, "Low Dose Images")
+                self.uid_series(source, patient, study, "Full Dose Images")
+                if patient == "C001":
+                    bad = low.resolve()
+            original_copy = counterparts.copy_source
+            def copy(src, dst, size):
+                if Path(src).resolve() == bad:
+                    raise OSError(5, "Input/output error", src)
+                return original_copy(src, dst, size)
+            with patch.object(sys, "argv", ["stage", "--source", str(source), "--destination", str(destination), "--patient-limit", "2"]), \
+                    patch.object(stage.time, "sleep"), \
+                    patch.object(stage.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="ext4\n")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                stage.main()
+                with patch.object(sys, "argv", ["counterparts", "--local-root", str(destination), "--include-low", "--copy"]), \
+                        patch.object(counterparts, "copy_source", side_effect=copy), self.assertRaises(SystemExit):
+                    counterparts.main()
+            report = json.loads((destination / "counterpart_status.json").read_text())
+            self.assertEqual(len(report["copied_folders"]), 3)
+            self.assertEqual(report["errors"][0]["operation"], "copy")
+            self.assertEqual(report["errors"][0]["errno"], 5)
+            self.assertEqual(len(list((destination / "C002").rglob("*.dcm"))), 4)
+
     def test_mount_copy_and_counterparts_work_without_rclone(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

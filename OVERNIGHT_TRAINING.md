@@ -44,6 +44,32 @@ checksum or proof that the Drive source contains every original TCIA instance.
 The runner first lists candidates, then copies low/full sibling groups together
 so that acquisition can retain usable candidate pairs when its budget expires.
 
+Mounted IDC layouts such as `DICOM_IDC_GCS/.../C074/<StudyUID>/CT_<SeriesUID>`
+are classified from sampled DICOM headers, using `stop_before_pixels=True`.
+The sample must identify reconstructed CT, a known low/full-dose image
+description, and patient/study/series identifiers consistent with the folder.
+Projections and scouts remain excluded. This identifies staging candidates;
+inventory, complete-copy checks, geometry and alignment screening still apply
+to the copied data before paired training.
+
+Directory/header/size reads that raise an OS error get one retry, then the
+unreadable candidate is skipped and recorded. `discovery_status.json` is updated
+during scanning with candidates, errors and whether the target/directory limit
+was reached. A scan with read errors is explicitly incomplete. No successful
+previous staging plan is replaced when the new scan finds no candidates.
+Full-dose discovery records errors and unmatched low-dose candidates in
+`counterpart_status.json`. Failed copy attempts retain partial files, return a
+failure status, and do not qualify as complete local series. These safeguards
+do not repair the underlying Drive mount or establish why it returned EIO.
+
+To inspect only the newly found IDC branch without copying image series:
+
+```bash
+~/raid/Clara/envs/ldct-cpython/bin/python -I -u scripts/stage_ldct_rclone.py \
+  --source "$HOME/raid/Clara/new_drive/LDCT_and_Projection_Data_Chest/DICOM_IDC_GCS" \
+  --destination "$HOME/raid/Clara/ldct_discovery_idc" --patient-limit 20
+```
+
 For a bounded acquisition attempt followed by training on the usable local data:
 
 ```bash
