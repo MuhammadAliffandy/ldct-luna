@@ -110,6 +110,24 @@ class OvernightTests(unittest.TestCase):
         later = datetime(2026, 12, 8, 9, tzinfo=WIB)
         self.assertEqual(next_morning(later), datetime(2026, 12, 9, 8, tzinfo=WIB))
 
+    def test_existing_manifest_skips_acquisition_and_preserves_split(self):
+        import csv
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "existing.csv"
+            rows = [{"patient_id": "C002", "split": "train"}, {"patient_id": "C012", "split": "val"}]
+            with manifest.open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=rows[0]); writer.writeheader(); writer.writerows(rows)
+            args = SimpleNamespace(run_dir=root / "run", work_dir=root / "work", local_root=root / "local",
+                stop_at=time.time()+3600, patients=2, existing_manifest=manifest)
+            runner = NightRun(args)
+            with patch.object(runner, "step", side_effect=AssertionError("acquisition must not run")), \
+                    patch.object(runner, "train") as training:
+                runner.pipeline()
+            training.assert_called_once_with(root / "run/training_manifest.csv", smoke=False)
+            self.assertTrue(runner.status["acquisition_skipped"])
+            self.assertEqual(runner.status["matched_patient_ids"], ["C002", "C012"])
+
     def test_gpu_selection_respects_visibility_and_activity(self):
         result = subprocess.CompletedProcess([], 0, stdout="0, GPU-a, 9000, 50\n1, GPU-b, 10, 0\n")
         with patch("scripts.run_ldct_overnight.subprocess.run", return_value=result), patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}):

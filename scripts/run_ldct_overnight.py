@@ -131,6 +131,8 @@ class NightRun:
             event = {"step": name, "attempt": attempt, "command": command, "started_at": time.time()}
             self.status["events"].append(event)
             with (self.directory / f"{name}.log").open("a") as log:
+                log.write(f"Process launch at {datetime.now(WIB).isoformat()}: {json.dumps(command)}\n")
+                log.flush()
                 self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
                     env=self.env, cwd=self.repo, start_new_session=True)
                 term_at = None
@@ -151,6 +153,10 @@ class NightRun:
                     except subprocess.TimeoutExpired:
                         pass
                 event.update(returncode=self.process.returncode, ended_at=time.time(), timed_out=term_at is not None)
+                if self.process.returncode < 0:
+                    event["signal"] = signal.Signals(-self.process.returncode).name
+                event["elapsed_seconds"] = round(event["ended_at"]-event["started_at"], 2)
+                event["log_path"] = str(self.directory / f"{name}.log")
                 self.process = None
             self.update("running", last_step=event)
             if event["returncode"] == 0 and not event["timed_out"]:
@@ -162,6 +168,17 @@ class NightRun:
     def pipeline(self):
         args, work, local = self.args, self.args.work_dir, self.args.local_root
         work.mkdir(parents=True, exist_ok=True)
+        if getattr(args, "existing_manifest", None):
+            fields, rows = read_csv(args.existing_manifest)
+            train_ids = {r["patient_id"] for r in rows if r.get("split") == "train"}
+            val_ids = {r["patient_id"] for r in rows if r.get("split") == "val"}
+            if not train_ids or not val_ids or train_ids & val_ids:
+                raise ValueError("Existing manifest needs disjoint nonempty train and validation patients")
+            manifest = self.directory / "training_manifest.csv"
+            write_csv(manifest, fields, rows)
+            self.update("running", mode="existing_manifest_validation", matched_patient_ids=sorted(train_ids | val_ids),
+                        validation_patients=len(val_ids), acquisition_skipped=True)
+            return self.train(manifest, smoke=False)
         if (work / "denoising_pairs.csv").exists():
             shutil.copy2(work / "denoising_pairs.csv", self.directory / "initial_accepted_pairs.csv")
         acquisition_deadline = min(args.stop_at-1800, time.time()+args.acquisition_hours*3600)
@@ -209,6 +226,10 @@ class NightRun:
                 row["split"] = "train"
             write_csv(manifest, fields, candidates)
             self.update("running", mode="fallback_smoke_no_validation", reason="Fewer than three accepted patients; original C002 pilot only, capped at 30 total epochs")
+        return self.train(manifest, smoke)
+
+    def train(self, manifest, smoke):
+        args, work = self.args, self.args.work_dir
         self.status["manifest"] = str(manifest)
         training_deadline = args.stop_at-600
         gpu = None
@@ -225,7 +246,7 @@ class NightRun:
         model_dir = self.directory / "model"
         model_dir.mkdir(exist_ok=True)
         command = self.command("train_ldct_denoising.py", "--manifest", manifest, "--output", model_dir,
-            "--epochs", 30 if smoke else 100000, "--steps", 100 if smoke else 200,
+            "--epochs", 30 if smoke else getattr(args, "epochs", 100000), "--steps", 100 if smoke else getattr(args, "steps", 200),
             "--patches-per-pair", 8, "--stop-at", training_deadline)
         if smoke:
             command += ["--smoke-test"]
@@ -256,6 +277,10 @@ class NightRun:
         self.status["checkpoint"] = str(checkpoint) if checkpoint.exists() else None
         if not checkpoint.exists():
             trained = False
+        self.status["training_failures"] = [e for e in self.status["events"] if e["step"].startswith("training") and e.get("returncode") != 0]
+        if not trained and self.status["training_failures"]:
+            failed = self.status["training_failures"][-1]
+            self.status["error"] = f'Training exit {failed.get("returncode")} ({failed.get("signal", "no signal")}), timeout={failed.get("timed_out")}; log={failed.get("log_path")}'
         metrics_path = model_dir / "metrics.jsonl"
         if metrics_path.exists():
             records = [json.loads(line) for line in metrics_path.read_text().splitlines() if line.strip()]
@@ -284,12 +309,21 @@ def main():
     parser.add_argument("--acquisition-hours", type=float, default=2)
     parser.add_argument("--until", help="ISO timestamp with timezone; default next 08:00 Asia/Jakarta")
     parser.add_argument("--gpu", default="auto")
+    parser.add_argument("--existing-manifest", type=Path, help="Train from an existing frozen split; skip all data acquisition/preparation")
+    parser.add_argument("--hours", type=float, help="Runtime limit from launch, instead of --until or next morning")
+    parser.add_argument("--epochs", type=int, default=100000)
+    parser.add_argument("--steps", type=int, default=200)
     args = parser.parse_args()
     for key in ("run_dir", "work_dir", "local_root"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
-    if args.patients < 3 or args.acquisition_hours <= 0:
+    if args.patients < 3 or args.acquisition_hours <= 0 or args.epochs < 1 or args.steps < 1:
         parser.error("patients >=3 and acquisition-hours >0 required")
-    target = datetime.fromisoformat(args.until) if args.until else next_morning()
+    if args.hours is not None and (args.until or args.hours < 0.5):
+        parser.error("Use --hours >=0.5 without --until")
+    if args.existing_manifest:
+        args.existing_manifest = args.existing_manifest.expanduser().resolve(strict=True)
+        args.patients = len({r["patient_id"] for r in read_csv(args.existing_manifest)[1]})
+    target = datetime.now(WIB)+timedelta(hours=args.hours) if args.hours is not None else datetime.fromisoformat(args.until) if args.until else next_morning()
     if target.tzinfo is None:
         parser.error("--until must include a timezone, e.g. +07:00")
     args.stop_at = target.timestamp()

@@ -138,6 +138,8 @@ def main():
     report = {"patient_id": row["patient_id"], "low_uid": row["low_uid"], "checkpoint": str(checkpoint),
               "manifest": str(manifest), "manifest_split": row.get("split"),
               "checkpoint_epoch": state["epoch"], "smoke_checkpoint": state["smoke_test"],
+              "checkpoint_epoch_complete": state.get("epoch_complete", True),
+              "checkpoint_steps_completed": state.get("steps_completed_in_epoch"),
               "evaluation_role": "descriptive case comparison; no held-out performance claim",
               "metric_domain": "all voxels on the same native grid, HU clipped to [-1000,1000]; PSNR range=2000 HU",
               "outside_window_output": "source HU retained outside [-1000,1000]",

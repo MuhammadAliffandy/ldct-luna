@@ -2,14 +2,29 @@
 
 import argparse
 from collections import OrderedDict
+from contextlib import nullcontext
 import csv
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import signal
+import sys
 import time
+
+if __name__ == "__main__":
+    print(f"Training process boot: pid={os.getpid()} python={sys.executable}", flush=True)
+    import resource
+    print(f"Process limits: cpu={resource.getrlimit(resource.RLIMIT_CPU)} address_space={resource.getrlimit(resource.RLIMIT_AS)}", flush=True)
+    for name in ("memory.max", "memory.current", "memory.events"):
+        resource_path = Path("/sys/fs/cgroup") / name
+        if resource_path.is_file():
+            try:
+                print(f"cgroup {name}: {resource_path.read_text().strip()}", flush=True)
+            except OSError as error:
+                print(f"cgroup {name}: unavailable ({error})", flush=True)
 
 import numpy as np
 import SimpleITK as sitk
@@ -67,36 +82,86 @@ def read_pairs(manifest, smoke):
 
 
 class PatchSampler:
-    def __init__(self, shape):
+    def __init__(self, shape, cache_dir=None):
         self.shape = tuple(shape)
         self.cache = OrderedDict()
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        if self.cache_dir:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def header(path):
+        reader = sitk.ImageFileReader()
+        reader.SetFileName(str(path))
+        reader.ReadImageInformation()
+        if reader.GetDimension() != 3 or reader.GetNumberOfComponents() != 1:
+            raise ValueError("Expected scalar 3D images")
+        return reader
+
+    def open_volume(self, path):
+        path = Path(path)
+        target = None
+        if self.cache_dir:
+            stat = path.stat()
+            signature = f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
+            target = self.cache_dir / (hashlib.sha256(signature.encode()).hexdigest() + ".npy")
+            if target.exists():
+                return np.load(target, mmap_mode="r", allow_pickle=False)
+        print(f"Loading one source volume: {path.name}", flush=True)
+        image = sitk.ReadImage(str(path))
+        volume = sitk.GetArrayFromImage(image)
+        del image
+        if target is None:
+            return volume
+        temporary = target.with_name(target.stem + f".{os.getpid()}.partial.npy")
+        np.save(temporary, volume, allow_pickle=False)
+        del volume
+        temporary.replace(target)
+        return np.load(target, mmap_mode="r", allow_pickle=False)
 
     def sample(self, row, rng):
         key = (row["low_image"], row["full_image"])
         if key not in self.cache:
-            a, b = sitk.ReadImage(key[0]), sitk.ReadImage(key[1])
+            # Evict before allocating the next pair; disk-backed arrays remain
+            # read-only and normalization is limited to each sampled patch.
+            while len(self.cache) >= (2 if self.cache_dir else 1):
+                self.cache.popitem(last=False)
+            print(f'Opening pair for patient {row["patient_id"]}', flush=True)
+            a, b = self.header(key[0]), self.header(key[1])
             if a.GetSize() != b.GetSize() or any(not np.allclose(getattr(a, f)(), getattr(b, f)(), rtol=0, atol=1e-4)
                     for f in ("GetSpacing", "GetOrigin", "GetDirection")):
                 raise ValueError("Pair geometry changed or mismatched; registration must be reviewed")
-            if a.GetDimension() != 3 or a.GetNumberOfComponentsPerPixel() != 1:
-                raise ValueError("Expected scalar 3D images")
-            arrays = []
-            for image in (a, b):
-                volume = np.clip(sitk.GetArrayFromImage(image).astype(np.float32), -1000, 1000) / 1000
-                padding = [(0, max(0, needed - n)) for n, needed in zip(volume.shape, self.shape)]
-                arrays.append(np.pad(volume, padding, constant_values=-1))
-            self.cache[key] = arrays
-            while len(self.cache) > 2:
-                self.cache.popitem(last=False)
+            self.cache[key] = [self.open_volume(path) for path in key]
         self.cache.move_to_end(key)
         a, b = self.cache[key]
         for _ in range(5):
             slices = tuple(slice(start, start + needed) for start, needed in
-                           ((int(rng.integers(0, n - needed + 1)), needed) for n, needed in zip(a.shape, self.shape)))
-            x, y = a[slices], b[slices]
+                           ((int(rng.integers(0, max(0, n-needed) + 1)), needed) for n, needed in zip(a.shape, self.shape)))
+            patches = []
+            for volume in (a, b):
+                tile = np.array(volume[slices], dtype=np.float32, copy=True)
+                padding = [(0, needed-n) for n, needed in zip(tile.shape, self.shape)]
+                if any(end for _, end in padding):
+                    tile = np.pad(tile, padding, constant_values=-1000)
+                if not np.isfinite(tile).all():
+                    raise ValueError(f'Non-finite CT values for patient {row["patient_id"]}')
+                np.clip(tile, -1000, 1000, out=tile)
+                tile /= 1000
+                patches.append(tile)
+            x, y = patches
             if np.mean(x > -0.95) > 0.05:
                 break
-        return torch.from_numpy(x.copy())[None, None], torch.from_numpy(y.copy())[None, None]
+        return torch.from_numpy(x)[None, None], torch.from_numpy(y)[None, None]
+
+
+def amp_context(device):
+    return torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
+
+
+def atomic_checkpoint(path, state):
+    temporary = path.with_suffix(".partial.pth")
+    torch.save(state, temporary)
+    temporary.replace(path)
 
 
 def evaluate(model, rows, sampler, device, stop=None):
@@ -109,7 +174,7 @@ def evaluate(model, rows, sampler, device, stop=None):
                 if stop and stop():
                     return {"validation_incomplete": True, "validation_patches": len(errors)}
                 x, y = (v.to(device) for v in sampler.sample(row, rng))
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with amp_context(device):
                     result = model(x)
                 result = result.float().clamp(-1, 1)
                 errors.append(F.mse_loss(result, y).item())
@@ -132,10 +197,14 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=float, default=0, help="UTC Unix timestamp for graceful checkpoint-and-stop")
     parser.add_argument("--patches-per-pair", type=int, default=1, help="Reuse a loaded pair for this many consecutive random patches")
+    parser.add_argument("--cache-dir", type=Path, help="Disk-backed raw volume cache; default OUTPUT/volume_cache")
+    parser.add_argument("--checkpoint-every", type=int, default=25)
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda", help="CPU supports local diagnostic tests")
     args = parser.parse_args()
-    if min(args.patch) < 4 or args.epochs < 1 or args.steps < 1 or args.lr <= 0 or args.patches_per_pair < 1:
+    if min(args.patch) < 4 or args.epochs < 1 or args.steps < 1 or args.lr <= 0 or args.patches_per_pair < 1 or args.checkpoint_every < 1:
         parser.error("patch dimensions >=4, epochs/steps/lr >0 required")
     train, val = read_pairs(args.manifest.expanduser().resolve(), args.smoke_test)
+    print(f"Manifest ready: {len(train)} train pairs, {len(val)} validation pairs", flush=True)
     fingerprint = hashlib.sha256(json.dumps(sorted(train + val, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
     interrupted = [False]
     def request_stop(signum, frame):
@@ -144,12 +213,13 @@ def main():
     signal.signal(signal.SIGINT, request_stop)
     def stop():
         return interrupted[0] or bool(args.stop_at and time.time() >= args.stop_at)
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+    if args.device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("This pilot configuration requires a CUDA GPU with BF16 support (DGX H100)")
     torch.manual_seed(42)
     random.seed(42)
     rng = np.random.default_rng(42)
-    device = torch.device("cuda")
+    device = torch.device(args.device)
+    print(f"Initializing model on {device}", flush=True)
     model = ResidualUNet3D().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     args.output = args.output.expanduser().resolve()
@@ -167,12 +237,19 @@ def main():
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         start, best = state["epoch"], state["best_val_psnr"]
-    sampler = PatchSampler(args.patch)
+    cache_dir = args.cache_dir.expanduser().resolve() if args.cache_dir else args.output / "volume_cache"
+    sampler = PatchSampler(args.patch, cache_dir)
     (args.output / "config.json").write_text(json.dumps({**vars(args), "task": "paired_3d_denoising",
         "architecture": "small_residual_unet3d", "train_pairs": len(train), "val_pairs": len(val),
         "normalization": "HU clipped [-1000,1000], divided by 1000", "seed": 42,
         "manifest_fingerprint": fingerprint, "train_patient_ids": sorted({r["patient_id"] for r in train}),
         "val_patient_ids": sorted({r["patient_id"] for r in val})}, default=str, indent=2))
+    def checkpoint(epoch, step, complete, validation_complete=False):
+        return {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
+                "epoch": epoch+1 if complete else epoch, "epoch_complete": complete,
+                "steps_completed_in_epoch": step, "manifest_fingerprint": fingerprint,
+                "validation_complete": validation_complete, "best_val_psnr": best, "smoke_test": args.smoke_test,
+                "architecture": "small_residual_unet3d", "normalization": "HU_clip_1000_div_1000"}
     for index in range(start, args.epochs):
         if stop():
             print("Stop requested before epoch; existing checkpoints retained", flush=True)
@@ -186,7 +263,7 @@ def main():
                 row = train[int(rng.integers(len(train)))]
             x, y = (v.to(device) for v in sampler.sample(row, rng))
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with amp_context(device):
                 prediction = model(x)
                 loss = F.l1_loss(prediction.float(), y)
             loss.backward()
@@ -194,27 +271,24 @@ def main():
             optimizer.step()
             losses.append(loss.item() * 1000)
             print(f"epoch {index+1}/{args.epochs} step {step+1}/{args.steps} ({100*(step+1)/args.steps:.0f}%) train_MAE_HU={losses[-1]:.3f}", flush=True)
+            if step == 0 or (step+1) % args.checkpoint_every == 0:
+                atomic_checkpoint(latest, checkpoint(index, step+1, False))
         if not losses:
             break
         complete = len(losses) == args.steps
         metrics = {"epoch": index + 1, "epoch_complete": complete, "steps_completed": len(losses),
                    "mode": "smoke_no_validation" if args.smoke_test else "patient_split_validation",
                    "train_patch_mae_hu": float(np.mean(losses))}
+        atomic_checkpoint(latest, checkpoint(index, len(losses), complete))
         if val and not stop():
             metrics.update(evaluate(model, val, sampler, device, stop))
         improved = "val_patch_psnr_db" in metrics and metrics["val_patch_psnr_db"] > best
         if improved:
             best = metrics["val_patch_psnr_db"]
-        state = {"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
-                 "epoch": index + 1 if complete else index, "epoch_complete": complete,
-                 "steps_completed_in_epoch": len(losses), "manifest_fingerprint": fingerprint,
-                 "best_val_psnr": best, "smoke_test": args.smoke_test,
-                 "architecture": "small_residual_unet3d", "normalization": "HU_clip_1000_div_1000"}
-        temp = args.output / "latest.partial.pth"
-        torch.save(state, temp)
-        temp.replace(latest)
+        state = checkpoint(index, len(losses), complete, not val or "val_patch_psnr_db" in metrics)
+        atomic_checkpoint(latest, state)
         if improved:
-            torch.save(state, args.output / "best.pth")
+            atomic_checkpoint(args.output / "best.pth", state)
         with (args.output / "metrics.jsonl").open("a") as handle:
             handle.write(json.dumps(metrics) + "\n")
         print(json.dumps(metrics), flush=True)

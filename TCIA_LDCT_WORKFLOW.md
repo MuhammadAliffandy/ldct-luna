@@ -73,8 +73,9 @@ with a segmentation loss applied to full-dose intensity images.
 
 Preprocessing preserves the converted native voxel grid. Both images are
 clipped to [-1000, 1000] HU and divided by 1000. The default training patch is
-64x128x128 in Z/Y/X order, batch size one, BF16 on an H100. A two-pair RAM cache
-avoids reopening every NIfTI for each patch. Patch sampling favors non-air
+64x128x128 in Z/Y/X order, batch size one, BF16 on an H100. A read-only disk-backed
+raw-volume cache avoids keeping normalized whole volumes in RAM. Only sampled
+patches are converted to float32 and normalized. Patch sampling favors non-air
 regions; target tissue is not inferred as a segmentation mask.
 
 With only one matched patient, run an explicitly labeled smoke test:

@@ -61,7 +61,10 @@ the wait and stops at the training deadline.
 
 Training uses 200 steps per epoch, eight random patches from a loaded pair
 before selecting another, BF16, gradient clipping, and checkpoints after each
-epoch. `best.pth` is selected by deterministic validation patch PSNR;
+epoch, as well as after the first update, every 25 steps and before validation.
+Raw image caches are memory-mapped from disk and patches are normalized on
+demand, reducing anonymous RAM allocation when switching patients.
+`best.pth` is selected by deterministic validation patch PSNR;
 `latest.pth` also saves interrupted-epoch progress. Resume requires an identical
 manifest fingerprint. If training fails, one smaller-patch retry uses the last
 checkpoint when available. Changing patch shape can change model behavior;
@@ -120,3 +123,35 @@ bash scripts/start_ldct_overnight.sh --patients 20 --until '2026-12-08T08:00:00+
 
 Choose a future timestamp at least 30 minutes away. The simple default command
 calculates the next morning automatically.
+
+## Recover training from the already prepared five-patient split
+
+The reported first overnight run retained C002, C004, C012, C016 and C021, with
+one validation patient. Acquisition exited with code 1; both training attempts
+were killed by SIGKILL (-9) after roughly 13–15 seconds without a runner timeout.
+Those return codes alone do not establish an OOM cause. A later manual GPU-1
+run completed two training steps and validation. The source acquisition errors
+remain a separate issue in `stage_low.log` and `stage_full.log`.
+
+For recovery, train directly from that frozen split. This bypasses rclone,
+staging, pairing and split reassignment. The launcher resolves the old manifest
+path before moving `overnight_latest` to the new run, so the old manifest and
+reports remain intact. GPU 1 is used only if idle and permitted; otherwise the
+runner waits within its time budget:
+
+```bash
+git pull origin main
+bash scripts/start_ldct_overnight.sh \
+  --existing-manifest ~/raid/Clara/ldct_work/overnight_latest/training_manifest.csv \
+  --gpu 1 --hours 2 --epochs 50 --steps 100
+```
+
+This starts fresh weights for the preserved 4/1 split, stops after at most 50
+epochs or its two-hour budget (with inference time reserved), and retains the
+smoke checkpoint separately. Read the new `status.json` and `training.log`.
+Logs now start before heavy Python imports, include process limits, and record
+signal/exit information in the morning report. CPU diagnostics and tests verify
+train/validation/resume and preserving weights before a simulated validation
+failure; the actual DGX SIGKILL source has not been established or reproduced
+by this workspace. If the OS/admin/scheduler sends SIGKILL again, a Python
+handler cannot prevent it; use process/cgroup/kernel evidence to identify it.
