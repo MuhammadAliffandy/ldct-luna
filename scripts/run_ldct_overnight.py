@@ -171,6 +171,16 @@ class NightRun:
         work.mkdir(parents=True, exist_ok=True)
         if getattr(args, "existing_manifest", None):
             fields, rows = read_csv(args.existing_manifest)
+            if not {"patient_id", "split", "low_image", "full_image"}.issubset(fields or []):
+                raise ValueError("Existing manifest must include patient_id, split, low_image, and full_image")
+            if any(r.get("split") not in {"train", "val"} for r in rows):
+                raise ValueError("Existing training manifest may contain train/val only; keep test patients out")
+            for row in rows:
+                for key in ("low_image", "full_image"):
+                    path = Path(row[key]).expanduser()
+                    if not path.is_absolute():
+                        path = args.existing_manifest.parent / path
+                    row[key] = str(path.resolve(strict=True))
             train_ids = {r["patient_id"] for r in rows if r.get("split") == "train"}
             val_ids = {r["patient_id"] for r in rows if r.get("split") == "val"}
             if not train_ids or not val_ids or train_ids & val_ids:
@@ -178,7 +188,9 @@ class NightRun:
             manifest = self.directory / "training_manifest.csv"
             write_csv(manifest, fields, rows)
             self.update("running", mode="existing_manifest_validation", matched_patient_ids=sorted(train_ids | val_ids),
-                        validation_patients=len(val_ids), acquisition_skipped=True)
+                        training_patients=len(train_ids), validation_patients=len(val_ids),
+                        source_manifest=str(args.existing_manifest), acquisition_skipped=True,
+                        test_split_excluded=True)
             return self.train(manifest, smoke=False)
         if (work / "denoising_pairs.csv").exists():
             shutil.copy2(work / "denoising_pairs.csv", self.directory / "initial_accepted_pairs.csv")
@@ -249,8 +261,9 @@ class NightRun:
         model_dir = self.directory / "model"
         model_dir.mkdir(exist_ok=True)
         command = self.command("train_ldct_denoising.py", "--manifest", manifest, "--output", model_dir,
-            "--epochs", 30 if smoke else getattr(args, "epochs", 100000), "--steps", 100 if smoke else getattr(args, "steps", 200),
-            "--patches-per-pair", 8, "--stop-at", training_deadline)
+            "--epochs", 30 if smoke else args.epochs, "--steps", 100 if smoke else args.steps,
+            "--lr", args.lr, "--patch", *args.patch, "--patches-per-pair", args.patches_per_pair,
+            "--stop-at", training_deadline)
         if smoke:
             command += ["--smoke-test"]
             old = work / "runs/denoising_smoke/latest.pth"
@@ -270,7 +283,9 @@ class NightRun:
         self.status["gpu"] = gpu
         trained = self.step("training", command, min(args.stop_at-300, training_deadline+120))
         if not trained and not self.stop_requested and time.time() < training_deadline:
-            retry = [v for v in command if v != "--resume"] + ["--patch", "32", "96", "96"]
+            retry = [v for v in command if v != "--resume"]
+            patch_index = retry.index("--patch")
+            retry[patch_index:patch_index+4] = ["--patch", "32", "96", "96"]
             if (model_dir / "latest.pth").exists():
                 retry += ["--resume"]
             self.update("running", training_retry="Smaller patches after first training failure; see training.log")
@@ -317,11 +332,15 @@ def main():
     parser.add_argument("--hours", type=float, help="Runtime limit from launch, instead of --until or next morning")
     parser.add_argument("--epochs", type=int, default=100000)
     parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--patch", type=int, nargs=3, default=[64, 128, 128], metavar=("Z", "Y", "X"))
+    parser.add_argument("--patches-per-pair", type=int, default=8)
     args = parser.parse_args()
     for key in ("run_dir", "work_dir", "local_root"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
-    if args.patients < 3 or args.acquisition_hours <= 0 or args.epochs < 1 or args.steps < 1:
-        parser.error("patients >=3 and acquisition-hours >0 required")
+    if (args.patients < 3 or args.acquisition_hours <= 0 or args.epochs < 1 or args.steps < 1
+            or args.lr <= 0 or min(args.patch) < 4 or args.patches_per_pair < 1):
+        parser.error("patients >=3, positive training settings, and patch dimensions >=4 required")
     if args.hours is not None and (args.until or args.hours < 0.5):
         parser.error("Use --hours >=0.5 without --until")
     if args.existing_manifest:
