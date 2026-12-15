@@ -1,7 +1,8 @@
-"""Re-evaluate saved LDCT predictions on their frozen native-grid validation cases."""
+"""Evaluate a frozen LDCT checkpoint on native-grid validation or test volumes."""
 
 import argparse
 from collections import defaultdict
+import csv
 from datetime import datetime
 import hashlib
 import json
@@ -169,12 +170,35 @@ def evaluate_run(args):
         raise ValueError("Unsupported checkpoint architecture/normalization")
     if not state.get("epoch_complete") or not state.get("validation_complete"):
         raise ValueError("Expected a checkpoint with a completed epoch and validation")
+    if args.expected_epoch is not None and state["epoch"] != args.expected_epoch:
+        raise ValueError(f"Expected checkpoint epoch {args.expected_epoch}, found {state['epoch']}")
+    test_mode = args.test_manifest is not None
+    inference_manifest = manifest
+    if test_mode:
+        inference_manifest = args.test_manifest.expanduser().resolve(strict=True)
+        selected, _ = read_pairs(inference_manifest, smoke=True, test_only=True)
+        ids = lambda cohort: {row["patient_id"].strip().casefold() for row in cohort}
+        paths = lambda cohort: {Path(row[key]).resolve() for row in cohort for key in ("low_image", "full_image")}
+        uids = lambda cohort: {row[key] for row in cohort for key in ("low_uid", "full_uid") if row.get(key)}
+        if len(selected) != 7 or len(ids(selected)) != 7 or len(paths(selected)) != 14:
+            raise ValueError("Expected one distinct pair per patient for seven test patients")
+        if len({row.get("low_uid") for row in selected if row.get("low_uid")}) != 7:
+            raise ValueError("Expected seven distinct test low_uid values")
+        if ids(selected) & ids(rows) or paths(selected) & paths(rows) or uids(selected) & uids(rows):
+            raise ValueError("Test cohort overlaps the frozen train/validation manifest")
+    inference_manifest_hash = digest(inference_manifest)
     output = args.output.expanduser().resolve() if args.output else run / "evaluations" / (
         datetime.now(ZoneInfo("Asia/Jakarta")).strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}")
-    if output == run or any(output.is_relative_to(Path(row[key]).resolve().parent) for row in rows for key in ("low_image", "full_image")):
+    if output == run or any(output.is_relative_to(Path(row[key]).resolve().parent) for row in rows + selected for key in ("low_image", "full_image")):
         raise ValueError("Evaluation output must be separate from the run root and source image folders")
     output.mkdir(parents=True, exist_ok=False)
     (output / "training_manifest.csv").write_bytes(manifest.read_bytes())
+    if test_mode:
+        (output / "test_manifest.csv").write_bytes(inference_manifest.read_bytes())
+        with (output / "test_manifest_resolved.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(selected[0]))
+            writer.writeheader()
+            writer.writerows(selected)
     checkpoint_hash = digest(checkpoint)
     if file_signature(checkpoint) != checkpoint_signature:
         raise ValueError("Checkpoint changed during loading; evaluate a completed run")
@@ -182,14 +206,17 @@ def evaluate_run(args):
         "checkpoint": str(checkpoint), "checkpoint_sha256": checkpoint_hash, "checkpoint_epoch": state["epoch"],
         "manifest_sha256": digest(manifest), "architecture": state["architecture"],
         "train_patient_ids": sorted({r["patient_id"] for r in rows if r["split"] == "train"}),
-        "validation_patient_ids": sorted({r["patient_id"] for r in selected}),
-        "evaluation_role": "Checkpoint-selection validation; not an independent final test",
+        "validation_patient_ids": sorted({r["patient_id"] for r in rows if r["split"] == "val"}),
+        "evaluation_role": "Held-out test for frozen checkpoint" if test_mode else "Checkpoint-selection validation",
         "protocol": {"window_hu": [-1000, 1000], "psnr_range_hu": 2000,
             "regions": ["all voxels", "reference HU > -950; fixed intensity mask, not organ segmentation"],
             "resampling": False, "aggregation": "Mean cases within patient, then equal-weight mean across patients",
             "preview": "Native array planes with physical aspect ratio; no radiological reorientation",
             "provenance": "Files hashed at evaluation time; legacy inference reports were not hash-bound at creation"},
         "cases": [], "failures": [], "warnings": []}
+    if test_mode:
+        report.update(test_patient_ids=sorted({row["patient_id"] for row in selected}),
+                      test_manifest_sha256=inference_manifest_hash)
     log = run / "model/metrics.jsonl"
     records = [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
     scores = [row for row in records if row.get("epoch_complete") and row.get("val_patch_psnr_db") is not None]
@@ -200,7 +227,7 @@ def evaluate_run(args):
             "matches_log": best["epoch"] == state["epoch"] and math.isclose(best["val_patch_psnr_db"], state.get("best_val_psnr", -math.inf), abs_tol=1e-6)}
         if not report["checkpoint_selection"]["matches_log"]:
             report["warnings"].append("Saved best checkpoint disagrees with the peak validation PSNR in metrics.jsonl; evaluated the saved file without changing it")
-    print(f'Training patients: {len(report["train_patient_ids"])}; validation patients: {len(report["validation_patient_ids"])}; checkpoint epoch: {state["epoch"]}', flush=True)
+    print(f'Full-volume {"test" if test_mode else "validation"}: {len(selected)} pairs; checkpoint epoch: {state["epoch"]}', flush=True)
     for warning in report["warnings"]:
         print(f"WARNING: {warning}", flush=True)
     path = output / "evaluation_report.json"
@@ -214,7 +241,7 @@ def evaluate_run(args):
         try:
             case_dir = output / f"case_{number:03d}"
             case_dir.mkdir()
-            prediction = cached_prediction(run, row, checkpoint, state["epoch"], manifest)
+            prediction = None if test_mode else cached_prediction(run, row, checkpoint, state["epoch"], manifest)
             reused = prediction is not None
             if prediction is None:
                 if not args.infer_missing:
@@ -224,8 +251,11 @@ def evaluate_run(args):
                 if gpu is None:
                     raise RuntimeError("No idle permitted GPU for missing inference; existing jobs were left running")
                 command = [sys.executable, "-I", "-u", str(Path(__file__).with_name("infer_ldct_denoising.py")),
-                    "--manifest", str(manifest), "--checkpoint", str(checkpoint), "--low-uid", row["low_uid"],
+                    "--manifest", str(output / "test_manifest_resolved.csv" if test_mode else manifest),
+                    "--checkpoint", str(checkpoint), "--low-uid", row["low_uid"],
                     "--output", str(case_dir / "inference")]
+                if test_mode:
+                    command.append("--test-manifest")
                 with (case_dir / "inference.log").open("w") as handle:
                     subprocess.run(command, env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu},
                                    stdout=handle, stderr=subprocess.STDOUT, check=True, timeout=900)
@@ -244,7 +274,7 @@ def evaluate_run(args):
             files = {name: {"path": str(p), "sha256": digest(p), "size_bytes": signatures[name][2]} for name, p in paths.items()}
             if any(file_signature(p) != signatures[name] for name, p in paths.items()) or file_signature(checkpoint) != checkpoint_signature:
                 raise ValueError("A source/prediction/checkpoint changed during evaluation; case excluded")
-            case = {"patient_id": row["patient_id"], "low_uid": row["low_uid"], "split": "val",
+            case = {"patient_id": row["patient_id"], "low_uid": row["low_uid"], "split": row["split"],
                 "prediction_reused": reused, "frame_uid_exception_reviewed": row.get("frame_uid_exception_reviewed"),
                 "frame_uid_exception_auto_screened": row.get("frame_uid_exception_auto_screened"), "review_note": row.get("review_note"),
                 "files": files,
@@ -258,10 +288,19 @@ def evaluate_run(args):
             report["failures"].append({"patient_id": row["patient_id"], "low_uid": row["low_uid"], "error": str(error)})
             print(f'Case failed: {error}', flush=True)
         save()
+    if digest(inference_manifest) != inference_manifest_hash:
+        report["failures"].append({"error": "Inference manifest changed during evaluation"})
     report.update(state="partial" if report["failures"] else "complete_with_warnings" if report["warnings"] else "complete",
                   expected_cases=len(selected), completed_cases=len(report["cases"]),
                   patient_means=patient_means(report["cases"]))
     save()
+    if not report["failures"]:
+        for region, models in report["patient_means"].items():
+            print(region, flush=True)
+            for metric in ("psnr_db", "mae_hu", "rmse_hu"):
+                before, after = (models[name][metric]["mean"] for name in ("input", "denoised"))
+                if before is not None and after is not None:
+                    print(f"  {metric}: {before:.3f} -> {after:.3f}", flush=True)
     print(f'Evaluation {report["state"]}; report: {path}', flush=True)
     return report
 
@@ -270,6 +309,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--test-manifest", type=Path, help="Evaluate a frozen seven-patient test split")
+    parser.add_argument("--expected-epoch", type=int, help="Require this epoch in the saved best checkpoint")
     parser.add_argument("--infer-missing", action="store_true", help="Infer missing cases using an idle permitted GPU")
     parser.add_argument("--gpu", default="auto")
     args = parser.parse_args()

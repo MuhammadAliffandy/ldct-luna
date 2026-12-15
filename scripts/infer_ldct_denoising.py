@@ -93,6 +93,7 @@ def main():
     parser.add_argument("--work-dir", type=Path, default=Path("~/raid/Clara/ldct_work"))
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--manifest", type=Path, help="Optional frozen pair/split manifest for this run")
+    parser.add_argument("--test-manifest", action="store_true", help="Read a test-only manifest for inference")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--low-uid", help="Select a pair when the manifest contains more than one")
     parser.add_argument("--patch", nargs=3, type=int, default=[64, 128, 128])
@@ -100,7 +101,7 @@ def main():
     args = parser.parse_args()
     work = args.work_dir.expanduser().resolve()
     manifest = args.manifest.expanduser().resolve() if args.manifest else work / "denoising_pairs.csv"
-    rows, _ = read_pairs(manifest, smoke=True)
+    rows, _ = read_pairs(manifest, smoke=True, test_only=args.test_manifest)
     selected = [r for r in rows if not args.low_uid or r["low_uid"] == args.low_uid]
     if len(selected) != 1:
         parser.error("Select exactly one pair with --low-uid")

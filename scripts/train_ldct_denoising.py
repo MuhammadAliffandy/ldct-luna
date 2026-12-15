@@ -54,15 +54,18 @@ class ResidualUNet3D(nn.Module):
         return x + self.output(e)
 
 
-def read_pairs(manifest, smoke):
+def read_pairs(manifest, smoke, *, test_only=False):
     with manifest.open(newline="") as handle:
         rows = list(csv.DictReader(handle))
     if not rows:
         raise ValueError("No matched pairs. Stage full-dose images, inventory, convert all, and prepare pairs first.")
+    if test_only and not smoke:
+        raise ValueError("Test manifest loading is for evaluation only")
+    allowed_splits = {"test"} if test_only else {"train", "val"}
     patients = {}
     for row in rows:
-        if not row.get("patient_id") or row.get("split") not in {"train", "val"}:
-            raise ValueError("Every pair needs a patient_id and train/val split")
+        if not (row.get("patient_id") or "").strip() or row.get("split") not in allowed_splits:
+            raise ValueError(f"Every pair needs a patient_id and a split from {sorted(allowed_splits)}")
         if patients.setdefault(row["patient_id"], row["split"]) != row["split"]:
             raise ValueError("Patient leakage between training and validation")
         for key in ("low_image", "full_image"):
