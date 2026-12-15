@@ -193,6 +193,8 @@ def main():
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--patch", type=int, nargs=3, default=[64, 128, 128], metavar=("Z", "Y", "X"))
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--mse-weight", type=float, default=0.0,
+                        help="Weight of normalized MSE added to L1")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=float, default=0, help="UTC Unix timestamp for graceful checkpoint-and-stop")
@@ -203,6 +205,8 @@ def main():
     args = parser.parse_args()
     if min(args.patch) < 4 or args.epochs < 1 or args.steps < 1 or args.lr <= 0 or args.patches_per_pair < 1 or args.checkpoint_every < 1:
         parser.error("patch dimensions >=4, epochs/steps/lr >0 required")
+    if not math.isfinite(args.mse_weight) or args.mse_weight < 0:
+        parser.error("--mse-weight must be finite and nonnegative")
     train, val = read_pairs(args.manifest.expanduser().resolve(), args.smoke_test)
     print(f"Manifest ready: {len(train)} train pairs, {len(val)} validation pairs", flush=True)
     fingerprint = hashlib.sha256(json.dumps(sorted(train + val, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
@@ -234,6 +238,8 @@ def main():
             raise ValueError("Resume manifest differs from the checkpoint; start a new output run")
         if state.get("manifest_fingerprint") is None and not args.smoke_test:
             raise ValueError("Legacy checkpoint lacks manifest provenance; do not resume for validation")
+        if state.get("mse_weight", 0.0) != args.mse_weight:
+            raise ValueError("Resume requires the same MSE weight as the checkpoint")
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         start, best = state["epoch"], state["best_val_psnr"]
@@ -249,6 +255,7 @@ def main():
                 "epoch": epoch+1 if complete else epoch, "epoch_complete": complete,
                 "steps_completed_in_epoch": step, "manifest_fingerprint": fingerprint,
                 "validation_complete": validation_complete, "best_val_psnr": best, "smoke_test": args.smoke_test,
+                "mse_weight": args.mse_weight,
                 "architecture": "small_residual_unet3d", "normalization": "HU_clip_1000_div_1000"}
     for index in range(start, args.epochs):
         if stop():
@@ -264,12 +271,15 @@ def main():
             x, y = (v.to(device) for v in sampler.sample(row, rng))
             optimizer.zero_grad(set_to_none=True)
             with amp_context(device):
-                prediction = model(x)
-                loss = F.l1_loss(prediction.float(), y)
+                prediction = model(x).float()
+                mae = F.l1_loss(prediction, y)
+                loss = mae
+                if args.mse_weight:
+                    loss = loss + args.mse_weight * F.mse_loss(prediction, y)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
-            losses.append(loss.item() * 1000)
+            losses.append(mae.item() * 1000)
             print(f"epoch {index+1}/{args.epochs} step {step+1}/{args.steps} ({100*(step+1)/args.steps:.0f}%) train_MAE_HU={losses[-1]:.3f}", flush=True)
             if step == 0 or (step+1) % args.checkpoint_every == 0:
                 atomic_checkpoint(latest, checkpoint(index, step+1, False))
