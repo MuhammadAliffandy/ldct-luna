@@ -156,6 +156,8 @@ class NightRun:
                 event.update(returncode=self.process.returncode, ended_at=time.time(), timed_out=term_at is not None)
                 if self.process.returncode < 0:
                     event["signal"] = signal.Signals(-self.process.returncode).name
+                elif self.process.returncode in (128 + signal.SIGINT, 128 + signal.SIGTERM):
+                    event["signal"] = signal.Signals(self.process.returncode - 128).name
                 event["elapsed_seconds"] = round(event["ended_at"]-event["started_at"], 2)
                 event["log_path"] = str(self.directory / f"{name}.log")
                 self.process = None
@@ -282,7 +284,8 @@ class NightRun:
                     self.update("running", fallback_initialization="Fresh weights: prior smoke checkpoint incompatible or already at 30 epochs")
         self.status["gpu"] = gpu
         trained = self.step("training", command, min(args.stop_at-300, training_deadline+120))
-        if not trained and not self.stop_requested and time.time() < training_deadline:
+        if (not trained and not self.stop_requested and time.time() < training_deadline
+                and not self.status["events"][-1].get("signal")):
             retry = [v for v in command if v != "--resume"]
             patch_index = retry.index("--patch")
             retry[patch_index:patch_index+4] = ["--patch", "32", "96", "96"]
@@ -304,7 +307,7 @@ class NightRun:
             records = [json.loads(line) for line in metrics_path.read_text().splitlines() if line.strip()]
             self.status["training_epochs_logged"] = len(records)
             self.status["last_training_metrics"] = records[-1] if records else None
-        if checkpoint.exists() and not self.stop_requested and time.time() < args.stop_at:
+        if checkpoint.exists() and trained and not self.stop_requested and time.time() < args.stop_at:
             fields, run_rows = read_csv(manifest)
             selected = next((r for r in run_rows if r["split"] == "val"), run_rows[0])
             predictions = self.directory / "predictions"
@@ -313,7 +316,9 @@ class NightRun:
             if (predictions / "metrics.json").exists():
                 self.status["case_metrics"] = json.loads((predictions / "metrics.json").read_text())
                 self.status["comparison_png"] = str(predictions / "comparison.png")
-        self.update("stopped" if self.stop_requested else "finished" if trained else "training_failed",
+        interrupted = any(e.get("signal") for e in self.status["events"] if e["step"].startswith("training"))
+        self.update("stopped" if self.stop_requested else "training_interrupted" if interrupted
+                    else "finished" if trained else "training_failed",
                     note="Inspect mode, validation split, screening reports, checkpoints and case metrics. Completion is not a quality guarantee.")
 
 

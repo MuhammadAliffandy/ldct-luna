@@ -206,13 +206,13 @@ def main():
     train, val = read_pairs(args.manifest.expanduser().resolve(), args.smoke_test)
     print(f"Manifest ready: {len(train)} train pairs, {len(val)} validation pairs", flush=True)
     fingerprint = hashlib.sha256(json.dumps(sorted(train + val, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
-    interrupted = [False]
+    interrupted = [None]
     def request_stop(signum, frame):
-        interrupted[0] = True
+        interrupted[0] = signum
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     def stop():
-        return interrupted[0] or bool(args.stop_at and time.time() >= args.stop_at)
+        return interrupted[0] is not None or bool(args.stop_at and time.time() >= args.stop_at)
     if args.device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("This pilot configuration requires a CUDA GPU with BF16 support (DGX H100)")
     torch.manual_seed(42)
@@ -278,7 +278,8 @@ def main():
         complete = len(losses) == args.steps
         metrics = {"epoch": index + 1, "epoch_complete": complete, "steps_completed": len(losses),
                    "mode": "smoke_no_validation" if args.smoke_test else "patient_split_validation",
-                   "train_patch_mae_hu": float(np.mean(losses))}
+                   "train_patch_mae_hu": float(np.mean(losses)), "stop_signal": interrupted[0],
+                   "deadline_reached": bool(args.stop_at and time.time() >= args.stop_at)}
         atomic_checkpoint(latest, checkpoint(index, len(losses), complete))
         if val and not stop():
             metrics.update(evaluate(model, val, sampler, device, stop))
@@ -293,7 +294,10 @@ def main():
             handle.write(json.dumps(metrics) + "\n")
         print(json.dumps(metrics), flush=True)
         if stop():
-            print("Deadline/signal reached; latest checkpoint saved", flush=True)
+            if interrupted[0] is not None:
+                print(f"Signal {interrupted[0]} received; latest checkpoint saved", flush=True)
+                raise SystemExit(128 + interrupted[0])
+            print("Deadline reached; latest checkpoint saved", flush=True)
             break
 
 

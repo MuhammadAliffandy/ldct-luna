@@ -50,3 +50,33 @@ Later tuning runs can change one setting at a time while reusing the same
 train/validation manifest. For example, set `LDCT_LR=3e-4` for a learning-rate
 candidate. Every run gets a new checkpoint directory. Do not use test metrics
 to select among these candidates.
+
+## Resume an interrupted run
+
+The resume launcher continues from an existing run's `model/latest.pth` and
+the exact `training_manifest.csv` saved with it. It checks the checkpoint's
+manifest fingerprint, defaults to GPU 1, refuses to start if that GPU is busy,
+and prevents duplicate workers for the same run. It runs detached with `nohup`
+and `setsid`, and records a PID, a separate resume status file, and an append-only
+training log. If interrupted again, invoke the same command to resume from the
+latest checkpoint.
+
+For the interrupted run `20261215_141944_1188039`:
+
+```bash
+cd ~/raid/Clara/ldct-luna
+git pull origin main
+bash scripts/resume_ldct_full_v1_tuning.sh \
+  ~/raid/Clara/ldct_work/overnight_runs/20261215_141944_1188039
+```
+
+Monitor it with:
+
+```bash
+tail -F ~/raid/Clara/ldct_work/overnight_runs/20261215_141944_1188039/training_resume.log
+cat ~/raid/Clara/ldct_work/overnight_runs/20261215_141944_1188039/resume_status.json
+```
+
+The resume command defaults to a six-hour window and GPU 1. Set
+`LDCT_TUNING_HOURS` to change the window or `LDCT_GPU` to explicitly select a
+different device. It will not silently switch away from a busy GPU 1.
