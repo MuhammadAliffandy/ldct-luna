@@ -33,7 +33,7 @@ from torch import nn
 import torch.nn.functional as F
 
 
-ARCHITECTURE_WIDTHS = {"small_residual_unet3d": 8, "wide_residual_unet3d": 16}
+ARCHITECTURE_WIDTHS = {"small_residual_unet3d": 8, "wide_residual_unet3d": 16, "wider_residual_unet3d": 24}
 
 
 class ResidualUNet3D(nn.Module):

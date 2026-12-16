@@ -3,17 +3,22 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ldct_python="${LDCT_PYTHON:-$HOME/raid/Clara/envs/ldct-cpython/bin/python}"
-source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model]}" && pwd)"
+source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model | --wider-model]}" && pwd)"
 [[ -f "$source_run/model/best.pth" && -f "$source_run/training_manifest.csv" ]]
+runs_root="$(dirname "$source_run")"
+if [[ "${source_run##*/}" == candidate ]]; then
+    runs_root="$(dirname "$runs_root")"
+fi
 
 if [[ "${2:-}" != "--worker" ]]; then
     case "${2:-}" in
         "") experiment=loss ;;
         --wide-patch) experiment=wide_patch ;;
         --wide-model) experiment=wide_model ;;
+        --wider-model) experiment=wider_model ;;
         *) echo "Unknown experiment option: $2" >&2; exit 2 ;;
     esac
-    output="$(mktemp -d "$(dirname "$source_run")/${experiment}_comparison_XXXXXXXX")"
+    output="$(mktemp -d "$runs_root/${experiment}_comparison_XXXXXXXX")"
     nohup setsid --wait bash "$repo/scripts/compare_ldct_loss.sh" "$source_run" --worker "$experiment" "$output" \
         </dev/null >"$output/progress.log" 2>&1 &
     echo "Launcher PID: $!"
@@ -35,7 +40,7 @@ export CUDA_VISIBLE_DEVICES="$gpu"
 
 exec 9>"$source_run/resume.lock"
 flock -n 9 || { echo "Baseline run is still writing checkpoints."; exit 1; }
-exec 8>"$(dirname "$source_run")/gpu1_loss_comparison.lock"
+exec 8>"$runs_root/gpu1_loss_comparison.lock"
 flock -n 8 || { echo "Another LDCT comparison is active on GPU 1."; exit 1; }
 
 evaluate() {
@@ -49,12 +54,26 @@ if [[ "$experiment" == wide_patch ]]; then
     patch=(64 160 160)
     mse_weight=0
     label="L1 wide patch"
-elif [[ "$experiment" == wide_model ]]; then
-    architecture=wide_residual_unet3d
+elif [[ "$experiment" == wide_model || "$experiment" == wider_model ]]; then
     patch=(64 128 128)
     inference_patch=(64 160 160)
     mse_weight=0
-    label="L1 wider U-Net"
+    if [[ "$experiment" == wider_model ]]; then
+        architecture=wider_residual_unet3d
+        label="L1 U-Net 24 channels"
+        "$ldct_python" -I - "$source_run/model/config.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_text())
+if config.get("architecture") != "wide_residual_unet3d" or config.get("mse_weight") != 0:
+    raise SystemExit("Use the completed 16-channel L1 candidate as the baseline.")
+PY
+    else
+        architecture=wide_residual_unet3d
+        label="L1 U-Net 16 channels"
+    fi
 else
     patch=(64 128 128)
     mse_weight=0.25
@@ -64,10 +83,14 @@ fi
 echo "Training $label on GPU 1 with patch ${patch[*]} (ZYX)."
 mkdir -p "$candidate"
 cp "$source_run/training_manifest.csv" "$candidate/training_manifest.csv"
+cache_dir="$source_run/model/volume_cache"
+if [[ -f "$source_run/model/config.json" ]]; then
+    cache_dir="$("$ldct_python" -I -c 'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text()).get("cache_dir") or sys.argv[2])' "$source_run/model/config.json" "$cache_dir")"
+fi
 "$ldct_python" -I -u "$repo/scripts/train_ldct_denoising.py" \
     --manifest "$candidate/training_manifest.csv" --output "$candidate/model" \
     --epochs 100 --steps 200 --lr 1e-4 --patch "${patch[@]}" --patches-per-pair 8 \
-    --cache-dir "$source_run/model/volume_cache" --mse-weight "$mse_weight" --architecture "$architecture"
+    --cache-dir "$cache_dir" --mse-weight "$mse_weight" --architecture "$architecture"
 
 echo "Evaluating L1 baseline on full validation volumes."
 evaluate "$source_run" "$output/baseline_eval"
