@@ -131,7 +131,7 @@ def patient_means(cases):
     return result
 
 
-def cached_prediction(run, row, checkpoint, checkpoint_epoch, manifest):
+def cached_prediction(run, row, checkpoint, checkpoint_epoch, manifest, patch=(64, 128, 128)):
     folder = run / "predictions"
     prediction, report_path = folder / "denoised.nii.gz", folder / "metrics.json"
     if not prediction.is_file() or not report_path.is_file():
@@ -142,6 +142,8 @@ def cached_prediction(run, row, checkpoint, checkpoint_epoch, manifest):
         return None
     if (report.get("patient_id") != row["patient_id"] or report.get("low_uid") != row["low_uid"]
             or report.get("checkpoint_epoch") != checkpoint_epoch
+            or report.get("patch_zyx") != list(patch)
+            or report.get("overlap") != 0.5
             or Path(report.get("checkpoint", "")).resolve() != checkpoint.resolve()
             or Path(report.get("manifest", "")).resolve() != manifest.resolve()
             or checkpoint.stat().st_mtime_ns > report_path.stat().st_mtime_ns
@@ -211,6 +213,7 @@ def evaluate_run(args):
         "protocol": {"window_hu": [-1000, 1000], "psnr_range_hu": 2000,
             "regions": ["all voxels", "reference HU > -950; fixed intensity mask, not organ segmentation"],
             "resampling": False, "aggregation": "Mean cases within patient, then equal-weight mean across patients",
+            "inference_patch_zyx": list(args.patch), "inference_overlap": 0.5,
             "preview": "Native array planes with physical aspect ratio; no radiological reorientation",
             "provenance": "Files hashed at evaluation time; legacy inference reports were not hash-bound at creation"},
         "cases": [], "failures": [], "warnings": []}
@@ -241,7 +244,7 @@ def evaluate_run(args):
         try:
             case_dir = output / f"case_{number:03d}"
             case_dir.mkdir()
-            prediction = None if test_mode else cached_prediction(run, row, checkpoint, state["epoch"], manifest)
+            prediction = None if test_mode else cached_prediction(run, row, checkpoint, state["epoch"], manifest, args.patch)
             reused = prediction is not None
             if prediction is None:
                 if not args.infer_missing:
@@ -253,7 +256,7 @@ def evaluate_run(args):
                 command = [sys.executable, "-I", "-u", str(Path(__file__).with_name("infer_ldct_denoising.py")),
                     "--manifest", str(output / "test_manifest_resolved.csv" if test_mode else manifest),
                     "--checkpoint", str(checkpoint), "--low-uid", row["low_uid"],
-                    "--output", str(case_dir / "inference")]
+                    "--output", str(case_dir / "inference"), "--patch", *map(str, args.patch)]
                 if test_mode:
                     command.append("--test-manifest")
                 with (case_dir / "inference.log").open("w") as handle:
@@ -313,7 +316,11 @@ def main():
     parser.add_argument("--expected-epoch", type=int, help="Require this epoch in the saved best checkpoint")
     parser.add_argument("--infer-missing", action="store_true", help="Infer missing cases using an idle permitted GPU")
     parser.add_argument("--gpu", default="auto")
+    parser.add_argument("--patch", type=int, nargs=3, default=(64, 128, 128), metavar=("Z", "Y", "X"),
+                        help="Inference window size in voxels")
     args = parser.parse_args()
+    if min(args.patch) < 4:
+        parser.error("Patch dimensions must be at least 4")
     if evaluate_run(args)["failures"]:
         raise SystemExit(1)
 
