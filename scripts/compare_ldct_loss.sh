@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ldct_python="${LDCT_PYTHON:-$HOME/raid/Clara/envs/ldct-cpython/bin/python}"
-source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model | --wider-model | --hard-patches]}" && pwd)"
+source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model | --wider-model | --hard-patches | --resume-hard-patches JOB_DIR]}" && pwd)"
 [[ -f "$source_run/model/best.pth" && -f "$source_run/training_manifest.csv" ]]
 runs_root="$(dirname "$source_run")"
 if [[ "${source_run##*/}" == candidate ]]; then
@@ -11,17 +11,29 @@ if [[ "${source_run##*/}" == candidate ]]; then
 fi
 
 if [[ "${2:-}" != "--worker" ]]; then
+    resume=0
     case "${2:-}" in
         "") experiment=loss ;;
         --wide-patch) experiment=wide_patch ;;
         --wide-model) experiment=wide_model ;;
         --wider-model) experiment=wider_model ;;
         --hard-patches) experiment=hard_patches ;;
+        --resume-hard-patches)
+            experiment=hard_patches
+            output="$(cd "${3:?Pass the interrupted hard-patches job directory}" && pwd)"
+            [[ "$(dirname "$output")" == "$runs_root" && "${output##*/}" == hard_patches_comparison_* ]] ||
+                { echo "Choose a hard-patches job in $runs_root." >&2; exit 2; }
+            [[ -f "$output/candidate/model/latest.pth" ]] ||
+                { echo "Checkpoint missing from $output/candidate/model." >&2; exit 1; }
+            resume=1
+            ;;
         *) echo "Unknown experiment option: $2" >&2; exit 2 ;;
     esac
-    output="$(mktemp -d "$runs_root/${experiment}_comparison_XXXXXXXX")"
-    nohup setsid --wait bash "$repo/scripts/compare_ldct_loss.sh" "$source_run" --worker "$experiment" "$output" \
-        </dev/null >"$output/progress.log" 2>&1 &
+    if [[ "$resume" == 0 ]]; then
+        output="$(mktemp -d "$runs_root/${experiment}_comparison_XXXXXXXX")"
+    fi
+    nohup setsid --wait bash "$repo/scripts/compare_ldct_loss.sh" "$source_run" --worker "$experiment" "$output" "$resume" \
+        </dev/null >>"$output/progress.log" 2>&1 &
     echo "Launcher PID: $!"
     echo "Progress: tail -F '$output/progress.log'"
     echo "Comparison: $output/comparison.txt"
@@ -31,12 +43,24 @@ fi
 experiment="$3"
 output="$4"
 candidate="$output/candidate"
+resume="${5:-0}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 exec 9>"$source_run/resume.lock"
-flock -n 9 || { echo "Baseline run is still writing checkpoints."; exit 1; }
+flock -n 9 || { echo "Another process holds the baseline lock."; exit 1; }
 exec 8>"$runs_root/gpu1_loss_comparison.lock"
 flock -n 8 || { echo "Another LDCT comparison is active or waiting for a GPU."; exit 1; }
+
+training_flags=()
+if [[ "$resume" == 1 ]]; then
+    echo "Resuming the hard-patches job from $candidate/model/latest.pth."
+    cmp -s "$source_run/training_manifest.csv" "$candidate/training_manifest.csv" ||
+        { echo "Baseline and interrupted job manifests differ." >&2; exit 1; }
+    for path in baseline_eval candidate_eval; do
+        [[ ! -e "$output/$path" ]] || { echo "Evaluation already started in $output/$path." >&2; exit 1; }
+    done
+    training_flags+=(--resume)
+fi
 
 gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" "${LDCT_GPU:-1}" <<'PY'
 import os
@@ -135,7 +159,9 @@ fi
 
 echo "Training $label on GPU $gpu with patch ${patch[*]} (ZYX)."
 mkdir -p "$candidate"
-cp "$source_run/training_manifest.csv" "$candidate/training_manifest.csv"
+if [[ "$resume" == 0 ]]; then
+    cp "$source_run/training_manifest.csv" "$candidate/training_manifest.csv"
+fi
 cache_dir="$source_run/model/volume_cache"
 if [[ -f "$source_run/model/config.json" ]]; then
     cache_dir="$("$ldct_python" -I -c 'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text()).get("cache_dir") or sys.argv[2])' "$source_run/model/config.json" "$cache_dir")"
@@ -144,7 +170,7 @@ fi
     --manifest "$candidate/training_manifest.csv" --output "$candidate/model" \
     --epochs 100 --steps 200 --lr 1e-4 --patch "${patch[@]}" --patches-per-pair 8 \
     --cache-dir "$cache_dir" --mse-weight "$mse_weight" --architecture "$architecture" \
-    --hard-patch-fraction "$hard_patch_fraction"
+    --hard-patch-fraction "$hard_patch_fraction" "${training_flags[@]}"
 
 echo "Evaluating L1 baseline on full validation volumes."
 evaluate "$source_run" "$output/baseline_eval"
