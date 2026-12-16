@@ -32,17 +32,52 @@ experiment="$3"
 output="$4"
 candidate="$output/candidate"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-gpu="$("$ldct_python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from run_ldct_overnight import idle_gpu; print(idle_gpu("1") or "")' "$repo/scripts")"
-if [[ "$gpu" != 1 ]]; then
-    echo "GPU 1 is busy or unavailable."
-    exit 1
-fi
-export CUDA_VISIBLE_DEVICES="$gpu"
 
 exec 9>"$source_run/resume.lock"
 flock -n 9 || { echo "Baseline run is still writing checkpoints."; exit 1; }
 exec 8>"$runs_root/gpu1_loss_comparison.lock"
 flock -n 8 || { echo "Another LDCT comparison is active on GPU 1."; exit 1; }
+
+gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" <<'PY'
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+from run_ldct_overnight import idle_gpu
+
+try:
+    minutes = int(sys.argv[2])
+    if minutes < 0:
+        raise ValueError
+except ValueError:
+    raise SystemExit("LDCT_GPU_WAIT_MINUTES must be a nonnegative integer")
+
+uuid = subprocess.run(
+    ["nvidia-smi", "-i", "1", "--query-gpu=uuid", "--format=csv,noheader"],
+    capture_output=True, text=True, timeout=15,
+)
+if uuid.returncode or not uuid.stdout.strip():
+    raise SystemExit("GPU 1 is unavailable according to nvidia-smi")
+visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+if visible is not None and not {"1", uuid.stdout.strip()}.intersection(part.strip() for part in visible.split(",")):
+    raise SystemExit("GPU 1 is excluded by CUDA_VISIBLE_DEVICES in this session")
+
+deadline = time.monotonic() + minutes * 60
+while True:
+    gpu = idle_gpu("1")
+    if gpu is not None:
+        print(gpu)
+        break
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SystemExit(f"GPU 1 is still busy after waiting up to {minutes} minutes")
+    print(f"Waiting for GPU 1. {remaining / 60:.1f} minutes left.", file=sys.stderr, flush=True)
+    time.sleep(min(60, remaining))
+PY
+)"
+export CUDA_VISIBLE_DEVICES="$gpu"
 
 evaluate() {
     "$ldct_python" -I -u "$repo/scripts/evaluate_ldct_run.py" \
