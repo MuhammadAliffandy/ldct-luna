@@ -3,12 +3,17 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ldct_python="${LDCT_PYTHON:-$HOME/raid/Clara/envs/ldct-cpython/bin/python}"
-source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN}" && pwd)"
+source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch]}" && pwd)"
 [[ -f "$source_run/model/best.pth" && -f "$source_run/training_manifest.csv" ]]
 
-if [[ $# == 1 ]]; then
-    output="$(mktemp -d "$(dirname "$source_run")/loss_comparison_XXXXXXXX")"
-    nohup setsid --wait bash "$repo/scripts/compare_ldct_loss.sh" "$source_run" "$output" \
+if [[ "${2:-}" != "--worker" ]]; then
+    case "${2:-}" in
+        "") experiment=loss ;;
+        --wide-patch) experiment=wide_patch ;;
+        *) echo "Unknown experiment option: $2" >&2; exit 2 ;;
+    esac
+    output="$(mktemp -d "$(dirname "$source_run")/${experiment}_comparison_XXXXXXXX")"
+    nohup setsid --wait bash "$repo/scripts/compare_ldct_loss.sh" "$source_run" --worker "$experiment" "$output" \
         </dev/null >"$output/progress.log" 2>&1 &
     echo "Launcher PID: $!"
     echo "Progress: tail -F '$output/progress.log'"
@@ -16,7 +21,8 @@ if [[ $# == 1 ]]; then
     exit 0
 fi
 
-output="$2"
+experiment="$3"
+output="$4"
 candidate="$output/candidate"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 gpu="$("$ldct_python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from run_ldct_overnight import idle_gpu; print(idle_gpu("1") or "")' "$repo/scripts")"
@@ -29,48 +35,71 @@ export CUDA_VISIBLE_DEVICES="$gpu"
 exec 9>"$source_run/resume.lock"
 flock -n 9 || { echo "Baseline run is still writing checkpoints."; exit 1; }
 exec 8>"$(dirname "$source_run")/gpu1_loss_comparison.lock"
-flock -n 8 || { echo "Another loss comparison is active on GPU 1."; exit 1; }
+flock -n 8 || { echo "Another LDCT comparison is active on GPU 1."; exit 1; }
 
 evaluate() {
     "$ldct_python" -I -u "$repo/scripts/evaluate_ldct_run.py" \
         --run-dir "$1" --output "$2" --infer-missing --gpu 1
 }
 
-echo "Evaluating L1 baseline on full validation volumes."
-evaluate "$source_run" "$output/baseline_eval"
+if [[ "$experiment" == wide_patch ]]; then
+    patch=(64 160 160)
+    mse_weight=0
+    label="L1 wide patch"
+else
+    patch=(64 128 128)
+    mse_weight=0.25
+    label="L1 + MSE"
+fi
 
-echo "Training L1 + 0.25 MSE candidate on GPU 1."
+echo "Training $label on GPU 1 with patch ${patch[*]} (ZYX)."
 mkdir -p "$candidate"
 cp "$source_run/training_manifest.csv" "$candidate/training_manifest.csv"
 "$ldct_python" -I -u "$repo/scripts/train_ldct_denoising.py" \
     --manifest "$candidate/training_manifest.csv" --output "$candidate/model" \
-    --epochs 100 --steps 200 --lr 1e-4 --patch 64 128 128 --patches-per-pair 8 \
-    --cache-dir "$source_run/model/volume_cache" --mse-weight 0.25
+    --epochs 100 --steps 200 --lr 1e-4 --patch "${patch[@]}" --patches-per-pair 8 \
+    --cache-dir "$source_run/model/volume_cache" --mse-weight "$mse_weight"
+
+echo "Evaluating L1 baseline on full validation volumes."
+evaluate "$source_run" "$output/baseline_eval"
 
 echo "Evaluating candidate on the same full validation volumes."
 evaluate "$candidate" "$output/candidate_eval"
 
-"$ldct_python" -I - "$output" <<'PY' | tee "$output/comparison.txt"
+"$ldct_python" -I - "$output" "$label" <<'PY' | tee "$output/comparison.txt"
 import json
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
+label = sys.argv[2]
 baseline, candidate = (
     json.loads((root / name / "evaluation_report.json").read_text())
     for name in ("baseline_eval", "candidate_eval")
 )
 if baseline["manifest_sha256"] != candidate["manifest_sha256"]:
     raise SystemExit("Validation manifests differ.")
-if len(baseline["validation_patient_ids"]) != 8:
+if (len(baseline["validation_patient_ids"]) != 8
+        or baseline["validation_patient_ids"] != candidate["validation_patient_ids"]
+        or any(report["completed_cases"] != 8 for report in (baseline, candidate))):
     raise SystemExit("Expected eight validation patients.")
 print(f"Best checkpoint epochs: baseline={baseline['checkpoint_epoch']}, candidate={candidate['checkpoint_epoch']}")
 for region in ("all_voxels", "reference_gt_minus950_hu"):
     print(f"\n{region}")
-    print(f"{'Metric':<12} {'Input LDCT':>12} {'L1':>12} {'L1 + MSE':>12} {'Delta vs L1':>12}")
+    print(f"{'Metric':<12} {'Input LDCT':>12} {'L1 baseline':>12} {label:>14} {'Delta vs L1':>12}")
     base = baseline["patient_means"][region]
     tuned = candidate["patient_means"][region]
     for metric in ("psnr_db", "mae_hu", "rmse_hu"):
         raw, old, new = (model[metric]["mean"] for model in (base["input"], base["denoised"], tuned["denoised"]))
-        print(f"{metric:<12} {raw:12.3f} {old:12.3f} {new:12.3f} {new - old:+12.3f}")
+        print(f"{metric:<12} {raw:12.3f} {old:12.3f} {new:14.3f} {new - old:+12.3f}")
+    input_mae = base["input"]["mae_hu"]["mean"]
+    baseline_mae = base["denoised"]["mae_hu"]["mean"]
+    candidate_mae = tuned["denoised"]["mae_hu"]["mean"]
+    if input_mae > 0:
+        print(f"MAE reduction: L1 baseline {100 * (1 - baseline_mae / input_mae):.2f}%, "
+              f"{label} {100 * (1 - candidate_mae / input_mae):.2f}%")
+        if region == "all_voxels":
+            target = 0.2 * input_mae
+            print(f"80% validation target: MAE <= {target:.3f} HU "
+                  f"({'met' if candidate_mae <= target else 'pending'})")
 PY
