@@ -179,7 +179,14 @@ cache_dir="$source_run/model/volume_cache"
 if [[ -f "$source_run/model/config.json" ]]; then
     cache_dir="$("$ldct_python" -I -c 'import json, sys; from pathlib import Path; print(json.loads(Path(sys.argv[1]).read_text()).get("cache_dir") or sys.argv[2])' "$source_run/model/config.json" "$cache_dir")"
 fi
-"$ldct_python" -I -u "$repo/scripts/train_ldct_denoising.py" \
+trainer=("$ldct_python" -I -u "$repo/scripts/train_ldct_denoising.py")
+if [[ "${LDCT_TRACE_SIGTERM:-0}" == 1 ]]; then
+    command -v strace >/dev/null || { echo "strace is unavailable for signal tracing." >&2; exit 1; }
+    signal_log="$(mktemp "$output/sigterm_XXXXXXXX.log")"
+    echo "Signal trace: $signal_log"
+    trainer=(strace -f -tt --seccomp-bpf -e trace=none -e signal=SIGTERM -o "$signal_log" "${trainer[@]}")
+fi
+"${trainer[@]}" \
     --manifest "$candidate/training_manifest.csv" --output "$candidate/model" \
     --epochs 100 --steps 200 --lr 1e-4 --patch "${patch[@]}" --patches-per-pair 8 \
     --cache-dir "$cache_dir" --mse-weight "$mse_weight" --architecture "$architecture" \
