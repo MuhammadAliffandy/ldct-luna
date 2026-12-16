@@ -75,7 +75,7 @@ def keep_complete_copies(local, work):
     return status
 
 
-def idle_gpu(selection="auto"):
+def idle_gpu(selection="auto", *, max_used_mib=2048):
     raw = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
                          check=True, capture_output=True, text=True, timeout=15).stdout
     allowed = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -87,7 +87,7 @@ def idle_gpu(selection="auto"):
             continue
         if selection != "auto" and selection not in {index, uid}:
             continue
-        if float(memory) < 2048 and float(utilization) < 20:
+        if float(memory) < max_used_mib and float(utilization) < 20:
             candidates.append((float(memory), index))
     return min(candidates)[1] if candidates else None
 

@@ -250,7 +250,7 @@ def evaluate_run(args):
                 if not args.infer_missing:
                     raise ValueError("No matching cached prediction; rerun with --infer-missing")
                 from run_ldct_overnight import idle_gpu
-                gpu = idle_gpu(args.gpu)
+                gpu = idle_gpu(args.gpu, max_used_mib=args.gpu_max_used_mib)
                 if gpu is None:
                     raise RuntimeError("No idle permitted GPU for missing inference; existing jobs were left running")
                 command = [sys.executable, "-I", "-u", str(Path(__file__).with_name("infer_ldct_denoising.py")),
@@ -316,9 +316,13 @@ def main():
     parser.add_argument("--expected-epoch", type=int, help="Require this epoch in the saved best checkpoint")
     parser.add_argument("--infer-missing", action="store_true", help="Infer missing cases using an idle permitted GPU")
     parser.add_argument("--gpu", default="auto")
+    parser.add_argument("--gpu-max-used-mib", type=int, default=2048,
+                        help="Exclusive upper bound on used GPU memory before inference")
     parser.add_argument("--patch", type=int, nargs=3, default=(64, 128, 128), metavar=("Z", "Y", "X"),
                         help="Inference window size in voxels")
     args = parser.parse_args()
+    if args.gpu_max_used_mib <= 0:
+        parser.error("--gpu-max-used-mib must be positive")
     if min(args.patch) < 4:
         parser.error("Patch dimensions must be at least 4")
     if evaluate_run(args)["failures"]:

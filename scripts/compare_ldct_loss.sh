@@ -62,7 +62,8 @@ if [[ "$resume" == 1 ]]; then
     training_flags+=(--resume)
 fi
 
-gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" "${LDCT_GPU:-1}" <<'PY'
+gpu_max_used_mib="${LDCT_GPU_MAX_USED_MIB:-2048}"
+gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" "${LDCT_GPU:-1}" "$gpu_max_used_mib" <<'PY'
 import os
 import subprocess
 import sys
@@ -79,6 +80,14 @@ except ValueError:
     raise SystemExit("LDCT_GPU_WAIT_MINUTES must be a nonnegative integer")
 
 selection = sys.argv[3]
+try:
+    max_used_mib = int(sys.argv[4])
+    if max_used_mib <= 0:
+        raise ValueError
+except ValueError:
+    raise SystemExit("LDCT_GPU_MAX_USED_MIB must be a positive integer")
+if selection == "auto" and max_used_mib > 2048:
+    raise SystemExit("Select a specific GPU when raising the used-memory limit")
 devices = subprocess.run(
     ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
     check=True, capture_output=True, text=True, timeout=15,
@@ -98,23 +107,27 @@ if allowed is not None and not any(identifiers & allowed for identifiers in matc
 
 deadline = time.monotonic() + minutes * 60
 while True:
-    gpu = idle_gpu(selection)
+    gpu = idle_gpu(selection, max_used_mib=max_used_mib)
     if gpu is not None:
         print(gpu)
         break
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise SystemExit(f"No idle device for selection {selection!r} after waiting up to {minutes} minutes")
+        raise SystemExit(
+            f"No eligible GPU for {selection!r} after {minutes} minutes "
+            f"(requires <{max_used_mib} MiB used and <20% utilization)"
+        )
     print(f"Waiting for {target}. {remaining / 60:.1f} minutes left.", file=sys.stderr, flush=True)
     time.sleep(min(60, remaining))
 PY
 )"
 export CUDA_VISIBLE_DEVICES="$gpu"
-echo "Selected GPU $gpu."
+echo "Selected GPU $gpu (used-memory limit: $gpu_max_used_mib MiB)."
 
 evaluate() {
     "$ldct_python" -I -u "$repo/scripts/evaluate_ldct_run.py" \
-        --run-dir "$1" --output "$2" --infer-missing --gpu "$gpu" --patch "${inference_patch[@]}"
+        --run-dir "$1" --output "$2" --infer-missing --gpu "$gpu" \
+        --gpu-max-used-mib "$gpu_max_used_mib" --patch "${inference_patch[@]}"
 }
 
 architecture=small_residual_unet3d
