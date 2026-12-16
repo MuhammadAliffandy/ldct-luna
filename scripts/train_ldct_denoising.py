@@ -126,7 +126,7 @@ class PatchSampler:
         temporary.replace(target)
         return np.load(target, mmap_mode="r", allow_pickle=False)
 
-    def sample(self, row, rng):
+    def sample(self, row, rng, challenging_rng=None):
         key = (row["low_image"], row["full_image"])
         if key not in self.cache:
             # Evict before allocating the next pair; disk-backed arrays remain
@@ -141,23 +141,45 @@ class PatchSampler:
             self.cache[key] = [self.open_volume(path) for path in key]
         self.cache.move_to_end(key)
         a, b = self.cache[key]
-        for _ in range(5):
-            slices = tuple(slice(start, start + needed) for start, needed in
-                           ((int(rng.integers(0, max(0, n-needed) + 1)), needed) for n, needed in zip(a.shape, self.shape)))
-            patches = []
-            for volume in (a, b):
-                tile = np.array(volume[slices], dtype=np.float32, copy=True)
-                padding = [(0, needed-n) for n, needed in zip(tile.shape, self.shape)]
-                if any(end for _, end in padding):
-                    tile = np.pad(tile, padding, constant_values=-1000)
-                if not np.isfinite(tile).all():
-                    raise ValueError(f'Non-finite CT values for patient {row["patient_id"]}')
-                np.clip(tile, -1000, 1000, out=tile)
-                tile /= 1000
-                patches.append(tile)
-            x, y = patches
-            if np.mean(x > -0.95) > 0.05:
-                break
+
+        def draw_patch(generator):
+            for _ in range(5):
+                slices = tuple(
+                    slice(start, start + needed)
+                    for start, needed in (
+                        (int(generator.integers(0, max(0, n - needed) + 1)), needed)
+                        for n, needed in zip(a.shape, self.shape)
+                    )
+                )
+                patches = []
+                for volume in (a, b):
+                    tile = np.array(volume[slices], dtype=np.float32, copy=True)
+                    padding = [(0, needed - n) for n, needed in zip(tile.shape, self.shape)]
+                    if any(end for _, end in padding):
+                        tile = np.pad(tile, padding, constant_values=-1000)
+                    if not np.isfinite(tile).all():
+                        raise ValueError(f'Non-finite CT values for patient {row["patient_id"]}')
+                    np.clip(tile, -1000, 1000, out=tile)
+                    tile /= 1000
+                    patches.append(tile)
+                if np.mean(patches[0] > -0.95) > 0.05:
+                    break
+            return patches
+
+        x, y = draw_patch(rng)
+        if challenging_rng is not None:
+            def score(low, full):
+                mask = full > -0.95
+                if np.mean(mask) <= 0.05 or np.mean(low > -0.95) <= 0.05:
+                    return -math.inf
+                return np.mean(np.abs(low[mask] - full[mask]))
+
+            best_score = score(x, y)
+            for _ in range(2):
+                low, full = draw_patch(challenging_rng)
+                candidate_score = score(low, full)
+                if candidate_score > best_score:
+                    x, y, best_score = low, full, candidate_score
         return torch.from_numpy(x)[None, None], torch.from_numpy(y)[None, None]
 
 
@@ -203,6 +225,8 @@ def main():
     parser.add_argument("--architecture", choices=ARCHITECTURE_WIDTHS, default="small_residual_unet3d")
     parser.add_argument("--mse-weight", type=float, default=0.0,
                         help="Weight of normalized MSE added to L1")
+    parser.add_argument("--hard-patch-fraction", type=float, default=0.0,
+                        help="Fraction of training steps using the hardest of three sampled patches")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=float, default=0, help="UTC Unix timestamp for graceful checkpoint-and-stop")
@@ -215,6 +239,8 @@ def main():
         parser.error("patch dimensions >=4, epochs/steps/lr >0 required")
     if not math.isfinite(args.mse_weight) or args.mse_weight < 0:
         parser.error("--mse-weight must be finite and nonnegative")
+    if not 0 <= args.hard_patch_fraction <= 1:
+        parser.error("--hard-patch-fraction must be between 0 and 1")
     train, val = read_pairs(args.manifest.expanduser().resolve(), args.smoke_test)
     print(f"Manifest ready: {len(train)} train pairs, {len(val)} validation pairs", flush=True)
     fingerprint = hashlib.sha256(json.dumps(sorted(train + val, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
@@ -230,6 +256,7 @@ def main():
     torch.manual_seed(42)
     random.seed(42)
     rng = np.random.default_rng(42)
+    challenging_rng = np.random.default_rng(43)
     device = torch.device(args.device)
     print(f"Initializing model on {device}", flush=True)
     model = ResidualUNet3D(ARCHITECTURE_WIDTHS[args.architecture]).to(device)
@@ -250,6 +277,8 @@ def main():
             raise ValueError("Resume requires the same MSE weight as the checkpoint")
         if state.get("architecture", "small_residual_unet3d") != args.architecture:
             raise ValueError("Resume requires the same architecture as the checkpoint")
+        if state.get("hard_patch_fraction", 0.0) != args.hard_patch_fraction:
+            raise ValueError("Resume requires the same hard patch fraction as the checkpoint")
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         start, best = state["epoch"], state["best_val_psnr"]
@@ -266,6 +295,7 @@ def main():
                 "steps_completed_in_epoch": step, "manifest_fingerprint": fingerprint,
                 "validation_complete": validation_complete, "best_val_psnr": best, "smoke_test": args.smoke_test,
                 "mse_weight": args.mse_weight,
+                "hard_patch_fraction": args.hard_patch_fraction,
                 "architecture": args.architecture, "normalization": "HU_clip_1000_div_1000"}
     for index in range(start, args.epochs):
         if stop():
@@ -273,12 +303,15 @@ def main():
             break
         model.train()
         losses = []
+        hard_patch_steps = 0
         for step in range(args.steps):
             if stop():
                 break
             if step % args.patches_per_pair == 0:
                 row = train[int(rng.integers(len(train)))]
-            x, y = (v.to(device) for v in sampler.sample(row, rng))
+            use_hard_patch = args.hard_patch_fraction > 0 and challenging_rng.random() < args.hard_patch_fraction
+            hard_patch_steps += int(use_hard_patch)
+            x, y = (v.to(device) for v in sampler.sample(row, rng, challenging_rng if use_hard_patch else None))
             optimizer.zero_grad(set_to_none=True)
             with amp_context(device):
                 prediction = model(x).float()
@@ -297,6 +330,7 @@ def main():
             break
         complete = len(losses) == args.steps
         metrics = {"epoch": index + 1, "epoch_complete": complete, "steps_completed": len(losses),
+                   "hard_patch_steps": hard_patch_steps,
                    "mode": "smoke_no_validation" if args.smoke_test else "patient_split_validation",
                    "train_patch_mae_hu": float(np.mean(losses)), "stop_signal": interrupted[0],
                    "deadline_reached": bool(args.stop_at and time.time() >= args.stop_at)}

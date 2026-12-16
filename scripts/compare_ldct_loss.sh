@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ldct_python="${LDCT_PYTHON:-$HOME/raid/Clara/envs/ldct-cpython/bin/python}"
-source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model | --wider-model]}" && pwd)"
+source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model | --wider-model | --hard-patches]}" && pwd)"
 [[ -f "$source_run/model/best.pth" && -f "$source_run/training_manifest.csv" ]]
 runs_root="$(dirname "$source_run")"
 if [[ "${source_run##*/}" == candidate ]]; then
@@ -16,6 +16,7 @@ if [[ "${2:-}" != "--worker" ]]; then
         --wide-patch) experiment=wide_patch ;;
         --wide-model) experiment=wide_model ;;
         --wider-model) experiment=wider_model ;;
+        --hard-patches) experiment=hard_patches ;;
         *) echo "Unknown experiment option: $2" >&2; exit 2 ;;
     esac
     output="$(mktemp -d "$runs_root/${experiment}_comparison_XXXXXXXX")"
@@ -50,26 +51,34 @@ evaluate() {
 
 architecture=small_residual_unet3d
 inference_patch=(64 128 128)
+hard_patch_fraction=0
 if [[ "$experiment" == wide_patch ]]; then
     patch=(64 160 160)
     mse_weight=0
     label="L1 wide patch"
-elif [[ "$experiment" == wide_model || "$experiment" == wider_model ]]; then
+elif [[ "$experiment" == wide_model || "$experiment" == wider_model || "$experiment" == hard_patches ]]; then
     patch=(64 128 128)
     inference_patch=(64 160 160)
     mse_weight=0
-    if [[ "$experiment" == wider_model ]]; then
-        architecture=wider_residual_unet3d
-        label="L1 U-Net 24 channels"
+    if [[ "$experiment" != wide_model ]]; then
         "$ldct_python" -I - "$source_run/model/config.json" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 config = json.loads(Path(sys.argv[1]).read_text())
-if config.get("architecture") != "wide_residual_unet3d" or config.get("mse_weight") != 0:
+if (config.get("architecture") != "wide_residual_unet3d" or config.get("mse_weight") != 0
+        or config.get("hard_patch_fraction", 0) != 0):
     raise SystemExit("Use the completed 16-channel L1 candidate as the baseline.")
 PY
+    fi
+    if [[ "$experiment" == wider_model ]]; then
+        architecture=wider_residual_unet3d
+        label="L1 U-Net 24 channels"
+    elif [[ "$experiment" == hard_patches ]]; then
+        architecture=wide_residual_unet3d
+        label="L1 hard patches"
+        hard_patch_fraction=0.5
     else
         architecture=wide_residual_unet3d
         label="L1 U-Net 16 channels"
@@ -90,7 +99,8 @@ fi
 "$ldct_python" -I -u "$repo/scripts/train_ldct_denoising.py" \
     --manifest "$candidate/training_manifest.csv" --output "$candidate/model" \
     --epochs 100 --steps 200 --lr 1e-4 --patch "${patch[@]}" --patches-per-pair 8 \
-    --cache-dir "$cache_dir" --mse-weight "$mse_weight" --architecture "$architecture"
+    --cache-dir "$cache_dir" --mse-weight "$mse_weight" --architecture "$architecture" \
+    --hard-patch-fraction "$hard_patch_fraction"
 
 echo "Evaluating L1 baseline on full validation volumes."
 evaluate "$source_run" "$output/baseline_eval"
