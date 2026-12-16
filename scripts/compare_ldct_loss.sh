@@ -36,9 +36,9 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID
 exec 9>"$source_run/resume.lock"
 flock -n 9 || { echo "Baseline run is still writing checkpoints."; exit 1; }
 exec 8>"$runs_root/gpu1_loss_comparison.lock"
-flock -n 8 || { echo "Another LDCT comparison is active on GPU 1."; exit 1; }
+flock -n 8 || { echo "Another LDCT comparison is active or waiting for a GPU."; exit 1; }
 
-gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" <<'PY'
+gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" "${LDCT_GPU:-1}" <<'PY'
 import os
 import subprocess
 import sys
@@ -54,34 +54,43 @@ try:
 except ValueError:
     raise SystemExit("LDCT_GPU_WAIT_MINUTES must be a nonnegative integer")
 
-uuid = subprocess.run(
-    ["nvidia-smi", "-i", "1", "--query-gpu=uuid", "--format=csv,noheader"],
-    capture_output=True, text=True, timeout=15,
-)
-if uuid.returncode or not uuid.stdout.strip():
-    raise SystemExit("GPU 1 is unavailable according to nvidia-smi")
+selection = sys.argv[3]
+devices = subprocess.run(
+    ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+    check=True, capture_output=True, text=True, timeout=15,
+).stdout.splitlines()
 visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-if visible is not None and not {"1", uuid.stdout.strip()}.intersection(part.strip() for part in visible.split(",")):
-    raise SystemExit("GPU 1 is excluded by CUDA_VISIBLE_DEVICES in this session")
+allowed = None if visible is None else {part.strip() for part in visible.split(",")}
+matched = []
+for device in devices:
+    identifiers = {part.strip() for part in device.split(",")}
+    if selection == "auto" or selection in identifiers:
+        matched.append(identifiers)
+target = "an available GPU" if selection == "auto" else f"GPU {selection}"
+if not matched:
+    raise SystemExit(f"{target} is unavailable according to nvidia-smi")
+if allowed is not None and not any(identifiers & allowed for identifiers in matched):
+    raise SystemExit(f"{target} is excluded by CUDA_VISIBLE_DEVICES in this session")
 
 deadline = time.monotonic() + minutes * 60
 while True:
-    gpu = idle_gpu("1")
+    gpu = idle_gpu(selection)
     if gpu is not None:
         print(gpu)
         break
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise SystemExit(f"GPU 1 is still busy after waiting up to {minutes} minutes")
-    print(f"Waiting for GPU 1. {remaining / 60:.1f} minutes left.", file=sys.stderr, flush=True)
+        raise SystemExit(f"No idle device for selection {selection!r} after waiting up to {minutes} minutes")
+    print(f"Waiting for {target}. {remaining / 60:.1f} minutes left.", file=sys.stderr, flush=True)
     time.sleep(min(60, remaining))
 PY
 )"
 export CUDA_VISIBLE_DEVICES="$gpu"
+echo "Selected GPU $gpu."
 
 evaluate() {
     "$ldct_python" -I -u "$repo/scripts/evaluate_ldct_run.py" \
-        --run-dir "$1" --output "$2" --infer-missing --gpu 1 --patch "${inference_patch[@]}"
+        --run-dir "$1" --output "$2" --infer-missing --gpu "$gpu" --patch "${inference_patch[@]}"
 }
 
 architecture=small_residual_unet3d
@@ -124,7 +133,7 @@ else
     label="L1 + MSE"
 fi
 
-echo "Training $label on GPU 1 with patch ${patch[*]} (ZYX)."
+echo "Training $label on GPU $gpu with patch ${patch[*]} (ZYX)."
 mkdir -p "$candidate"
 cp "$source_run/training_manifest.csv" "$candidate/training_manifest.csv"
 cache_dir="$source_run/model/volume_cache"
