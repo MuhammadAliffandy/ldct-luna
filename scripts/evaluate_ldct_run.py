@@ -156,7 +156,7 @@ def cached_prediction(run, row, checkpoint, checkpoint_epoch, manifest, patch=(6
 
 def evaluate_run(args):
     import torch
-    from train_ldct_denoising import read_pairs
+    from train_ldct_denoising import ARCHITECTURE_WIDTHS, read_pairs
     run = args.run_dir.expanduser().resolve(strict=True)
     manifest, checkpoint = run / "training_manifest.csv", run / "model/best.pth"
     rows, _ = read_pairs(manifest, smoke=True)
@@ -168,7 +168,7 @@ def evaluate_run(args):
     fingerprint = hashlib.sha256(json.dumps(sorted(rows, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
     if state.get("manifest_fingerprint") != fingerprint or state.get("smoke_test") is not False:
         raise ValueError("Checkpoint is not bound to this non-smoke train/validation manifest")
-    if state.get("architecture") != "small_residual_unet3d" or state.get("normalization") != "HU_clip_1000_div_1000":
+    if state.get("architecture") not in ARCHITECTURE_WIDTHS or state.get("normalization") != "HU_clip_1000_div_1000":
         raise ValueError("Unsupported checkpoint architecture/normalization")
     if not state.get("epoch_complete") or not state.get("validation_complete"):
         raise ValueError("Expected a checkpoint with a completed epoch and validation")

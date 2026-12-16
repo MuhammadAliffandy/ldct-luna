@@ -3,13 +3,14 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ldct_python="${LDCT_PYTHON:-$HOME/raid/Clara/envs/ldct-cpython/bin/python}"
-source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch]}" && pwd)"
+source_run="$(cd "${1:?Usage: bash scripts/compare_ldct_loss.sh BASELINE_RUN [--wide-patch | --wide-model]}" && pwd)"
 [[ -f "$source_run/model/best.pth" && -f "$source_run/training_manifest.csv" ]]
 
 if [[ "${2:-}" != "--worker" ]]; then
     case "${2:-}" in
         "") experiment=loss ;;
         --wide-patch) experiment=wide_patch ;;
+        --wide-model) experiment=wide_model ;;
         *) echo "Unknown experiment option: $2" >&2; exit 2 ;;
     esac
     output="$(mktemp -d "$(dirname "$source_run")/${experiment}_comparison_XXXXXXXX")"
@@ -39,13 +40,21 @@ flock -n 8 || { echo "Another LDCT comparison is active on GPU 1."; exit 1; }
 
 evaluate() {
     "$ldct_python" -I -u "$repo/scripts/evaluate_ldct_run.py" \
-        --run-dir "$1" --output "$2" --infer-missing --gpu 1
+        --run-dir "$1" --output "$2" --infer-missing --gpu 1 --patch "${inference_patch[@]}"
 }
 
+architecture=small_residual_unet3d
+inference_patch=(64 128 128)
 if [[ "$experiment" == wide_patch ]]; then
     patch=(64 160 160)
     mse_weight=0
     label="L1 wide patch"
+elif [[ "$experiment" == wide_model ]]; then
+    architecture=wide_residual_unet3d
+    patch=(64 128 128)
+    inference_patch=(64 160 160)
+    mse_weight=0
+    label="L1 wider U-Net"
 else
     patch=(64 128 128)
     mse_weight=0.25
@@ -58,7 +67,7 @@ cp "$source_run/training_manifest.csv" "$candidate/training_manifest.csv"
 "$ldct_python" -I -u "$repo/scripts/train_ldct_denoising.py" \
     --manifest "$candidate/training_manifest.csv" --output "$candidate/model" \
     --epochs 100 --steps 200 --lr 1e-4 --patch "${patch[@]}" --patches-per-pair 8 \
-    --cache-dir "$source_run/model/volume_cache" --mse-weight "$mse_weight"
+    --cache-dir "$source_run/model/volume_cache" --mse-weight "$mse_weight" --architecture "$architecture"
 
 echo "Evaluating L1 baseline on full validation volumes."
 evaluate "$source_run" "$output/baseline_eval"
@@ -79,6 +88,8 @@ baseline, candidate = (
 )
 if baseline["manifest_sha256"] != candidate["manifest_sha256"]:
     raise SystemExit("Validation manifests differ.")
+if baseline["protocol"] != candidate["protocol"]:
+    raise SystemExit("Evaluation protocols differ.")
 if (len(baseline["validation_patient_ids"]) != 8
         or baseline["validation_patient_ids"] != candidate["validation_patient_ids"]
         or any(report["completed_cases"] != 8 for report in (baseline, candidate))):
@@ -102,4 +113,12 @@ for region in ("all_voxels", "reference_gt_minus950_hu"):
             target = 0.2 * input_mae
             print(f"80% validation target: MAE <= {target:.3f} HU "
                   f"({'met' if candidate_mae <= target else 'pending'})")
+
+print(f"\n{'Patient':<12} {'L1 MAE (HU)':>13} {'Candidate MAE':>14} {'Delta (HU)':>12}")
+for old_case, new_case in zip(baseline["cases"], candidate["cases"], strict=True):
+    if (old_case["patient_id"], old_case["low_uid"]) != (new_case["patient_id"], new_case["low_uid"]):
+        raise SystemExit("Validation cases differ.")
+    old = old_case["metrics"]["all_voxels"]["denoised"]["mae_hu"]
+    new = new_case["metrics"]["all_voxels"]["denoised"]["mae_hu"]
+    print(f'{old_case["patient_id"]:<12} {old:13.3f} {new:14.3f} {new - old:+12.3f}')
 PY

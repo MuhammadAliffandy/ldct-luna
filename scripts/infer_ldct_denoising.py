@@ -15,7 +15,7 @@ import SimpleITK as sitk
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from train_ldct_denoising import ResidualUNet3D, read_pairs
+from train_ldct_denoising import ARCHITECTURE_WIDTHS, ResidualUNet3D, read_pairs
 
 
 def starts(length, patch, overlap):
@@ -119,10 +119,10 @@ def main():
             for f in ("GetSpacing", "GetOrigin", "GetDirection")):
         raise ValueError("Image/reference geometry mismatch")
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if state.get("architecture") != "small_residual_unet3d" or state.get("normalization") != "HU_clip_1000_div_1000":
+    if state.get("architecture") not in ARCHITECTURE_WIDTHS or state.get("normalization") != "HU_clip_1000_div_1000":
         raise ValueError("Checkpoint architecture or normalization is incompatible")
     device = torch.device("cuda")
-    model = ResidualUNet3D().to(device)
+    model = ResidualUNet3D(ARCHITECTURE_WIDTHS[state["architecture"]]).to(device)
     model.load_state_dict(state["model_state_dict"], strict=True)
     array = sitk.GetArrayFromImage(source).astype(np.float32)
     target = sitk.GetArrayFromImage(reference).astype(np.float32)

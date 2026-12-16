@@ -33,15 +33,19 @@ from torch import nn
 import torch.nn.functional as F
 
 
+ARCHITECTURE_WIDTHS = {"small_residual_unet3d": 8, "wide_residual_unet3d": 16}
+
+
 class ResidualUNet3D(nn.Module):
-    def __init__(self):
+    def __init__(self, width=8):
         super().__init__()
         def block(inputs, outputs):
             return nn.Sequential(nn.Conv3d(inputs, outputs, 3, padding=1), nn.GroupNorm(4, outputs), nn.SiLU(),
                                  nn.Conv3d(outputs, outputs, 3, padding=1), nn.GroupNorm(4, outputs), nn.SiLU())
-        self.enc1, self.enc2 = block(1, 8), block(8, 16)
-        self.bridge, self.dec2, self.dec1 = block(16, 32), block(48, 16), block(24, 8)
-        self.output = nn.Conv3d(8, 1, 1)
+        self.enc1, self.enc2 = block(1, width), block(width, 2 * width)
+        self.bridge = block(2 * width, 4 * width)
+        self.dec2, self.dec1 = block(6 * width, 2 * width), block(3 * width, width)
+        self.output = nn.Conv3d(width, 1, 1)
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
@@ -196,6 +200,7 @@ def main():
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--patch", type=int, nargs=3, default=[64, 128, 128], metavar=("Z", "Y", "X"))
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--architecture", choices=ARCHITECTURE_WIDTHS, default="small_residual_unet3d")
     parser.add_argument("--mse-weight", type=float, default=0.0,
                         help="Weight of normalized MSE added to L1")
     parser.add_argument("--smoke-test", action="store_true")
@@ -227,7 +232,7 @@ def main():
     rng = np.random.default_rng(42)
     device = torch.device(args.device)
     print(f"Initializing model on {device}", flush=True)
-    model = ResidualUNet3D().to(device)
+    model = ResidualUNet3D(ARCHITECTURE_WIDTHS[args.architecture]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     args.output = args.output.expanduser().resolve()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -243,13 +248,15 @@ def main():
             raise ValueError("Legacy checkpoint lacks manifest provenance; do not resume for validation")
         if state.get("mse_weight", 0.0) != args.mse_weight:
             raise ValueError("Resume requires the same MSE weight as the checkpoint")
+        if state.get("architecture", "small_residual_unet3d") != args.architecture:
+            raise ValueError("Resume requires the same architecture as the checkpoint")
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         start, best = state["epoch"], state["best_val_psnr"]
     cache_dir = args.cache_dir.expanduser().resolve() if args.cache_dir else args.output / "volume_cache"
     sampler = PatchSampler(args.patch, cache_dir)
     (args.output / "config.json").write_text(json.dumps({**vars(args), "task": "paired_3d_denoising",
-        "architecture": "small_residual_unet3d", "train_pairs": len(train), "val_pairs": len(val),
+        "train_pairs": len(train), "val_pairs": len(val),
         "normalization": "HU clipped [-1000,1000], divided by 1000", "seed": 42,
         "manifest_fingerprint": fingerprint, "train_patient_ids": sorted({r["patient_id"] for r in train}),
         "val_patient_ids": sorted({r["patient_id"] for r in val})}, default=str, indent=2))
@@ -259,7 +266,7 @@ def main():
                 "steps_completed_in_epoch": step, "manifest_fingerprint": fingerprint,
                 "validation_complete": validation_complete, "best_val_psnr": best, "smoke_test": args.smoke_test,
                 "mse_weight": args.mse_weight,
-                "architecture": "small_residual_unet3d", "normalization": "HU_clip_1000_div_1000"}
+                "architecture": args.architecture, "normalization": "HU_clip_1000_div_1000"}
     for index in range(start, args.epochs):
         if stop():
             print("Stop requested before epoch; existing checkpoints retained", flush=True)
