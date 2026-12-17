@@ -1,9 +1,9 @@
 """Stop this user's GPU 1 compute processes and resume an interrupted LDCT job."""
 
 import argparse
+import errno
 import os
 from pathlib import Path
-import select
 import signal
 import subprocess
 import time
@@ -38,41 +38,57 @@ def job_group_members(job, launcher):
     return {pid for pid, group, session in processes if group == session and group in groups}
 
 
-def stop_owned_processes(pids):
-    poll = select.poll()
-    pending = {}
+def process_identity(pid):
+    proc = Path(f"/proc/{pid}")
     try:
-        for pid in sorted(pids):
-            try:
-                fd = os.pidfd_open(pid)
-            except ProcessLookupError:
+        fields = (proc / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        if fields[0] != b"Z":
+            return proc.stat().st_uid, fields[19]
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    return None
+
+
+def stop_owned_processes(pids):
+    pending = {}
+    use_pidfd = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+    for pid in sorted(pids):
+        identity = process_identity(pid)
+        if identity is None:
+            continue
+        if identity[0] != os.geteuid():
+            print(f"Leaving PID {pid} owned by another account.", flush=True)
+            continue
+        fd = None
+        try:
+            if use_pidfd:
+                try:
+                    fd = os.pidfd_open(pid)
+                except OSError as error:
+                    if error.errno != errno.ENOSYS:
+                        raise
+            if process_identity(pid) != identity:
                 continue
-            try:
-                if Path(f"/proc/{pid}").stat().st_uid != os.geteuid():
-                    print(f"Leaving PID {pid} owned by another account.", flush=True)
-                    continue
+            if fd is None:
+                os.kill(pid, signal.SIGTERM)
+            else:
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
-                print(f"Sent SIGTERM to my PID {pid}.", flush=True)
-                poll.register(fd, select.POLLIN)
-                pending[fd] = pid
-            except FileNotFoundError:
-                continue
-            except ProcessLookupError:
-                continue
-            finally:
-                if fd not in pending:
-                    os.close(fd)
-        deadline = time.monotonic() + 60
-        while pending and time.monotonic() < deadline:
-            for fd, _ in poll.poll(max(0, int((deadline - time.monotonic()) * 1000))):
-                poll.unregister(fd)
+            print(f"Sent SIGTERM to my PID {pid}.", flush=True)
+            pending[pid] = identity
+        except ProcessLookupError:
+            continue
+        finally:
+            if fd is not None:
                 os.close(fd)
-                del pending[fd]
-        if pending:
-            raise SystemExit(f"Still stopping PIDs {sorted(pending.values())}. Check their logs before retrying.")
-    finally:
-        for fd in pending:
-            os.close(fd)
+
+    deadline = time.monotonic() + 60
+    while pending:
+        pending = {pid: identity for pid, identity in pending.items() if process_identity(pid) == identity}
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"Still stopping PIDs {sorted(pending)}. Check their logs before retrying.")
+        time.sleep(0.25)
 
 
 def main():
