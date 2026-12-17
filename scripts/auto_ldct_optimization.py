@@ -105,6 +105,7 @@ def main():
             if report.exists() and json.loads(report.read_text()).get("state") in {"complete", "complete_with_warnings"}:
                 return json.loads(report.read_text())
             destination.rename(destination.with_name(destination.name + f"_partial_{time.time_ns()}"))
+        status("evaluating", run_dir=str(run_dir))
         gpu = get_gpu()
         run([sys.executable, "-I", "-u", str(repo / "evaluate_ldct_run.py"),
              "--run-dir", str(run_dir), "--output", str(destination),
@@ -124,7 +125,12 @@ def main():
         candidate = session / f"edge_{weight:g}"
         candidate.mkdir(exist_ok=True)
         candidate_manifest = candidate / "training_manifest.csv"
-        candidate_manifest.write_text(manifest.read_text())
+        if candidate_manifest.exists():
+            candidate_train, candidate_val = read_pairs(candidate_manifest, smoke=False)
+            if candidate_train != train or candidate_val != val:
+                raise ValueError("Candidate manifest contents changed")
+        else:
+            candidate_manifest.write_bytes(manifest.read_bytes())
         model = candidate / "model"
         model.mkdir(exist_ok=True)
         report_path = candidate / "evaluation/evaluation_report.json"
@@ -144,8 +150,20 @@ def main():
                 status("incomplete_training", candidate=str(candidate))
                 return
         report = evaluate(candidate, candidate / "evaluation")
-        if report["manifest_sha256"] != base_report["manifest_sha256"]:
-            raise ValueError("Evaluation manifest mismatch")
+        baseline_rows = read_pairs(session / "baseline_eval/training_manifest.csv", smoke=False)
+        candidate_rows = read_pairs(candidate / "evaluation/training_manifest.csv", smoke=False)
+        if baseline_rows != candidate_rows or report["protocol"] != base_report["protocol"]:
+            status("failed", error="Evaluation manifest contents or protocol differ")
+            raise ValueError("Evaluation manifest contents or protocol differ")
+        def source_hashes(evaluation):
+            return {
+                (case["patient_id"], case["low_uid"]): (
+                    case["files"]["input"]["sha256"], case["files"]["reference"]["sha256"]
+                ) for case in evaluation["cases"]
+            }
+        if source_hashes(report) != source_hashes(base_report):
+            status("failed", error="Validation source volumes differ")
+            raise ValueError("Validation source volumes differ")
         mae = report["patient_means"]["all_voxels"]["denoised"]["mae_hu"]["mean"]
         reduction = 100 * (1 - mae / input_mae)
         results.append({"edge_weight": weight, "mae_hu": mae, "mae_reduction_percent": reduction,
