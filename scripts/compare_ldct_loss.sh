@@ -63,7 +63,7 @@ if [[ "$resume" == 1 ]]; then
 fi
 
 gpu_max_used_mib="${LDCT_GPU_MAX_USED_MIB:-2048}"
-gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" "${LDCT_GPU:-1}" "$gpu_max_used_mib" <<'PY'
+gpu="$("$ldct_python" -I - "$repo/scripts" "${LDCT_GPU_WAIT_MINUTES:-0}" "${LDCT_GPU:-auto}" "$gpu_max_used_mib" <<'PY'
 import os
 import subprocess
 import sys
