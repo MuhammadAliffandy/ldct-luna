@@ -112,6 +112,7 @@ def main():
             destination.with_suffix(".log"), {**os.environ, "CUDA_VISIBLE_DEVICES": gpu})
         return json.loads(report.read_text())
 
+    status("evaluating_baseline")
     base_report = evaluate(baseline, session / "baseline_eval")
     base_metric = base_report["patient_means"]["all_voxels"]
     input_mae = base_metric["input"]["mae_hu"]["mean"]

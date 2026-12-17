@@ -21,6 +21,30 @@ else:
 PY
 )"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
+if [[ "${1:-}" == "--clean-gpu1" ]]; then
+    exec 8>"$session/queue.lock"
+    flock -n 8 || { echo "The optimization queue is already active. Check its status before restarting."; exit 1; }
+    "$python_bin" -I - "$repo/scripts" <<'PY'
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+from restart_ldct_on_gpu1 import query_gpu, stop_owned_processes
+
+uuid = query_gpu("uuid", "gpu")[0].strip()
+visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+if visible is not None and not {"1", uuid}.intersection(part.strip() for part in visible.split(",")):
+    raise SystemExit("GPU 1 is outside this session's visible devices")
+pids = {int(row.strip()) for row in query_gpu("pid", "compute-apps") if row.strip().isdigit()}
+stop_owned_processes(pids)
+print("GPU 1 cleanup complete for processes owned by this account.", flush=True)
+PY
+    flock -u 8
+    exec 8>&-
+    export LDCT_GPU=1
+elif [[ $# != 0 ]]; then
+    echo "Usage: bash scripts/start_ldct_auto.sh [--clean-gpu1]" >&2
+    exit 2
+fi
 exec 9>"$runs/gpu1_loss_comparison.lock"
 flock -n 9 || { echo "Another LDCT comparison is active. Check its progress before starting the queue."; exit 1; }
 nohup setsid --wait "$python_bin" -I -u "$repo/scripts/auto_ldct_optimization.py" \
