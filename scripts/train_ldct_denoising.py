@@ -227,6 +227,8 @@ def main():
                         help="Weight of normalized MSE added to L1")
     parser.add_argument("--hard-patch-fraction", type=float, default=0.0,
                         help="Fraction of training steps using the hardest of three sampled patches")
+    parser.add_argument("--edge-weight", type=float, default=0.0,
+                        help="Extra L1 weight on reference differences of at least 100 HU per voxel")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=float, default=0, help="UTC Unix timestamp for graceful checkpoint-and-stop")
@@ -241,6 +243,8 @@ def main():
         parser.error("--mse-weight must be finite and nonnegative")
     if not 0 <= args.hard_patch_fraction <= 1:
         parser.error("--hard-patch-fraction must be between 0 and 1")
+    if not math.isfinite(args.edge_weight) or args.edge_weight < 0:
+        parser.error("--edge-weight must be finite and nonnegative")
     train, val = read_pairs(args.manifest.expanduser().resolve(), args.smoke_test)
     print(f"Manifest ready: {len(train)} train pairs, {len(val)} validation pairs", flush=True)
     fingerprint = hashlib.sha256(json.dumps(sorted(train + val, key=lambda r: (r.get("low_uid", ""), r["low_image"])), sort_keys=True).encode()).hexdigest()
@@ -279,6 +283,8 @@ def main():
             raise ValueError("Resume requires the same architecture as the checkpoint")
         if state.get("hard_patch_fraction", 0.0) != args.hard_patch_fraction:
             raise ValueError("Resume requires the same hard patch fraction as the checkpoint")
+        if state.get("edge_weight", 0.0) != args.edge_weight:
+            raise ValueError("Resume requires the same edge weight as the checkpoint")
         model.load_state_dict(state["model_state_dict"])
         optimizer.load_state_dict(state["optimizer_state_dict"])
         start, best = state["epoch"], state["best_val_psnr"]
@@ -296,6 +302,7 @@ def main():
                 "validation_complete": validation_complete, "best_val_psnr": best, "smoke_test": args.smoke_test,
                 "mse_weight": args.mse_weight,
                 "hard_patch_fraction": args.hard_patch_fraction,
+                "edge_weight": args.edge_weight,
                 "architecture": args.architecture, "normalization": "HU_clip_1000_div_1000"}
     for index in range(start, args.epochs):
         if stop():
@@ -317,6 +324,18 @@ def main():
                 prediction = model(x).float()
                 mae = F.l1_loss(prediction, y)
                 loss = mae
+                if args.edge_weight:
+                    with torch.no_grad():
+                        edge = torch.zeros_like(y)
+                        for axis in (2, 3, 4):
+                            delta = torch.diff(y, dim=axis).abs()
+                            left = [slice(None)] * y.ndim
+                            right = left.copy()
+                            left[axis], right[axis] = slice(None, -1), slice(1, None)
+                            edge[tuple(left)] = torch.maximum(edge[tuple(left)], delta)
+                            edge[tuple(right)] = torch.maximum(edge[tuple(right)], delta)
+                        weights = 1 + args.edge_weight * (edge >= 0.1).float()
+                    loss = ((prediction - y).abs() * weights).sum() / weights.sum()
                 if args.mse_weight:
                     loss = loss + args.mse_weight * F.mse_loss(prediction, y)
             loss.backward()
