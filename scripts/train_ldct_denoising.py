@@ -34,14 +34,17 @@ import torch.nn.functional as F
 
 
 ARCHITECTURE_WIDTHS = {"small_residual_unet3d": 8, "wide_residual_unet3d": 16, "wider_residual_unet3d": 24}
+ARCHITECTURE_WIDTHS.update(plain_unet3d=16, fullres_resnet3d=16)
 
 
 class ResidualUNet3D(nn.Module):
-    def __init__(self, width=8):
+    def __init__(self, width=8, normalize=True):
         super().__init__()
         def block(inputs, outputs):
-            return nn.Sequential(nn.Conv3d(inputs, outputs, 3, padding=1), nn.GroupNorm(4, outputs), nn.SiLU(),
-                                 nn.Conv3d(outputs, outputs, 3, padding=1), nn.GroupNorm(4, outputs), nn.SiLU())
+            return nn.Sequential(nn.Conv3d(inputs, outputs, 3, padding=1),
+                                 nn.GroupNorm(4, outputs) if normalize else nn.Identity(), nn.SiLU(),
+                                 nn.Conv3d(outputs, outputs, 3, padding=1),
+                                 nn.GroupNorm(4, outputs) if normalize else nn.Identity(), nn.SiLU())
         self.enc1, self.enc2 = block(1, width), block(width, 2 * width)
         self.bridge = block(2 * width, 4 * width)
         self.dec2, self.dec1 = block(6 * width, 2 * width), block(3 * width, width)
@@ -56,6 +59,35 @@ class ResidualUNet3D(nn.Module):
         d = self.dec2(torch.cat([F.interpolate(c, size=b.shape[-3:], mode="trilinear", align_corners=False), b], 1))
         e = self.dec1(torch.cat([F.interpolate(d, size=a.shape[-3:], mode="trilinear", align_corners=False), a], 1))
         return x + self.output(e)
+
+
+class FullResolutionResNet3D(nn.Module):
+    """3D restoration adaptation with scaled residual blocks and no downsampling."""
+
+    def __init__(self, width=16, blocks=8):
+        super().__init__()
+        self.input = nn.Conv3d(1, width, 3, padding=1)
+        self.blocks = nn.ModuleList([
+            nn.Sequential(nn.Conv3d(width, width, 3, padding=1), nn.ReLU(),
+                          nn.Conv3d(width, width, 3, padding=1))
+            for _ in range(blocks)
+        ])
+        self.output = nn.Conv3d(width, 1, 3, padding=1)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, x):
+        features = self.input(x)
+        for block in self.blocks:
+            features = features + 0.1 * block(features)
+        return x + self.output(features)
+
+
+def build_model(architecture):
+    width = ARCHITECTURE_WIDTHS[architecture]
+    if architecture == "fullres_resnet3d":
+        return FullResolutionResNet3D(width)
+    return ResidualUNet3D(width, normalize=architecture != "plain_unet3d")
 
 
 def read_pairs(manifest, smoke, *, test_only=False):
@@ -263,7 +295,7 @@ def main():
     challenging_rng = np.random.default_rng(43)
     device = torch.device(args.device)
     print(f"Initializing model on {device}", flush=True)
-    model = ResidualUNet3D(ARCHITECTURE_WIDTHS[args.architecture]).to(device)
+    model = build_model(args.architecture).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     args.output = args.output.expanduser().resolve()
     args.output.mkdir(parents=True, exist_ok=True)

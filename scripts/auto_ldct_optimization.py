@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--session", type=Path, required=True)
     parser.add_argument("--hours", type=float, default=12)
+    parser.add_argument("--study", choices=("edges", "restoration"), default="edges")
     args = parser.parse_args()
     if not 0 < args.hours <= 48:
         parser.error("--hours must be greater than zero and at most 48")
@@ -38,6 +39,9 @@ def main():
         raise ValueError("Choose the original 16-channel L1 baseline")
     queue_config = {"baseline": str(baseline), "manifest": manifest.read_text(),
                     "edge_weights": [0.5, 1.0, 2.0], "epochs": 100, "steps": 200}
+    if args.study == "restoration":
+        queue_config = {"baseline": str(baseline), "manifest": manifest.read_text(),
+                        "architectures": ["plain_unet3d", "fullres_resnet3d"], "epochs": 100, "steps": 200}
     config_path = session / "queue_config.json"
     if config_path.exists() and json.loads(config_path.read_text()) != queue_config:
         raise ValueError("Queue inputs changed")
@@ -119,10 +123,15 @@ def main():
     input_mae = base_metric["input"]["mae_hu"]["mean"]
     base_mae = base_metric["denoised"]["mae_hu"]["mean"]
     cache = config.get("cache_dir") or str(baseline / "model/volume_cache")
-    for weight in queue_config["edge_weights"]:
+    candidates = (
+        [(name, name, 0.0) for name in queue_config["architectures"]]
+        if args.study == "restoration"
+        else [(f"edge_{weight:g}", "wide_residual_unet3d", weight) for weight in queue_config["edge_weights"]]
+    )
+    for label, architecture, weight in candidates:
         if stopping or time.time() >= deadline:
             break
-        candidate = session / f"edge_{weight:g}"
+        candidate = session / label
         candidate.mkdir(exist_ok=True)
         candidate_manifest = candidate / "training_manifest.csv"
         if candidate_manifest.exists():
@@ -138,13 +147,13 @@ def main():
             gpu = get_gpu()
             command = [sys.executable, "-I", "-u", str(repo / "train_ldct_denoising.py"),
                        "--manifest", str(candidate_manifest), "--output", str(model),
-                       "--architecture", "wide_residual_unet3d", "--edge-weight", str(weight),
+                       "--architecture", architecture, "--edge-weight", str(weight),
                        "--epochs", "100", "--steps", "200", "--lr", "0.0001",
                        "--patch", "64", "128", "128", "--patches-per-pair", "8",
                        "--cache-dir", cache, "--stop-at", str(deadline)]
             if (model / "latest.pth").exists():
                 command.append("--resume")
-            status("training", edge_weight=weight, gpu=gpu)
+            status("training", candidate=label, edge_weight=weight, gpu=gpu)
             run(command, candidate / "training.log", {**os.environ, "CUDA_VISIBLE_DEVICES": gpu})
             if not (model / "best.pth").exists():
                 status("incomplete_training", candidate=str(candidate))
@@ -166,17 +175,17 @@ def main():
             raise ValueError("Validation source volumes differ")
         mae = report["patient_means"]["all_voxels"]["denoised"]["mae_hu"]["mean"]
         reduction = 100 * (1 - mae / input_mae)
-        results.append({"edge_weight": weight, "mae_hu": mae, "mae_reduction_percent": reduction,
+        results.append({"candidate": label, "edge_weight": weight, "mae_hu": mae, "mae_reduction_percent": reduction,
                         "delta_vs_baseline_hu": mae - base_mae, "report": str(report_path)})
         (session / "comparison.txt").write_text(
             f"Baseline MAE {base_mae:.3f} HU. 80% target <= {input_mae * 0.2:.3f} HU\n" +
-            "\n".join(f"edge={r['edge_weight']:g} MAE={r['mae_hu']:.3f} HU "
+            "\n".join(f"{r['candidate']} MAE={r['mae_hu']:.3f} HU "
                       f"reduction={r['mae_reduction_percent']:.2f}% "
                       f"delta={r['delta_vs_baseline_hu']:+.3f} HU" for r in results) + "\n")
         status("evaluated", target_met=reduction >= 80)
         if reduction >= 80:
             break
-    status("complete" if results and (results[-1]["mae_reduction_percent"] >= 80 or len(results) == 3)
+    status("complete" if results and (results[-1]["mae_reduction_percent"] >= 80 or len(results) == len(candidates))
            else "paused_at_budget")
 
 
