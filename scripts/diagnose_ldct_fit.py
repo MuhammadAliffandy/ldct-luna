@@ -1,6 +1,7 @@
 """Bounded fixed-training-patch fit diagnostic; results are not validation scores."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import signal
@@ -13,7 +14,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_ldct_overnight import idle_gpu
-from train_ldct_denoising import PatchSampler, build_model, read_pairs
+from train_ldct_denoising import PatchSampler, atomic_checkpoint, build_model, read_pairs
 
 
 def main():
@@ -25,6 +26,7 @@ def main():
     parser.add_argument("--convergence", action="store_true",
                         help="Fit only the 16-channel U-Net, with cosine learning-rate decay")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     if args.steps is None:
         args.steps = 2000 if args.convergence else 400
@@ -32,7 +34,7 @@ def main():
         parser.error("Use at most 30 minutes and a positive step count")
     args.session.mkdir(parents=True, exist_ok=True)
     report_path = args.session / "fit_report.json"
-    if report_path.exists():
+    if report_path.exists() and not args.resume:
         raise SystemExit(f"Existing diagnosis: {report_path}")
     train, _ = read_pairs(args.baseline / "training_manifest.csv", smoke=False)
     deadline = time.monotonic() + args.minutes * 60
@@ -67,11 +69,12 @@ def main():
     save()
     architectures = ("wide_residual_unet3d",) if args.convergence else ("wide_residual_unet3d", "fullres_resnet3d")
     selected = sorted(train, key=lambda item: item["patient_id"])[:3]
-    for row in selected:
+    for number, row in enumerate(selected, 1):
         if interrupted[0] or time.monotonic() >= deadline:
             break
         x, y = (v.to(device) for v in sampler.sample(row, np.random.default_rng(1234)))
         input_mae = F.l1_loss(x, y).item() * 1000
+        patch_hash = hashlib.sha256(x.cpu().numpy().tobytes() + y.cpu().numpy().tobytes()).hexdigest()
         for architecture in architectures:
             if interrupted[0] or time.monotonic() >= deadline:
                 break
@@ -91,9 +94,35 @@ def main():
                     "steps": 0, "input_patch_mae_hu": input_mae, "identity_init_mae_hu": identity_mae,
                     "best_seen_patch_mae_hu": best, "training_patch_reduction_percent": 0,
                     "curve": [], "completed": False}
+            checkpoint = args.session / f"patch_{number}_{architecture}.pth"
+            if args.resume and checkpoint.exists():
+                state = torch.load(checkpoint, map_location=device, weights_only=False)
+                if (state["patch_hash"] != patch_hash or state["max_steps"] != args.steps
+                        or state["convergence"] != args.convergence
+                        or state["case"]["patient_id"] != row["patient_id"]
+                        or state["case"]["architecture"] != architecture):
+                    raise ValueError("Diagnostic checkpoint settings or patch changed")
+                model.load_state_dict(state["model"])
+                optimizer.load_state_dict(state["optimizer"])
+                if scheduler is not None:
+                    scheduler.load_state_dict(state["scheduler"])
+                case = state["case"]
+                steps, best = case["steps"], case["best_seen_patch_mae_hu"]
+                print(f"Resume {row['patient_id']} {architecture} at step {steps}", flush=True)
             report["cases"].append(case)
+
+            def save_checkpoint():
+                atomic_checkpoint(checkpoint, {
+                    "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict() if scheduler else None,
+                    "case": case, "patch_hash": patch_hash, "max_steps": args.steps,
+                    "convergence": args.convergence,
+                })
+
             save()
-            for step in range(args.steps):
+            for step in range(steps, args.steps):
+                if case["completed"]:
+                    break
                 if interrupted[0] or time.monotonic() >= deadline:
                     break
                 optimizer.zero_grad(set_to_none=True)
@@ -113,6 +142,7 @@ def main():
                                 training_patch_reduction_percent=100 * (1 - best / input_mae) if input_mae else None)
                     case["curve"].append({"step": steps, "mae_hu": mae, "best_mae_hu": best,
                                           "learning_rate": optimizer.param_groups[0]["lr"]})
+                    save_checkpoint()
                     save()
                     print(f"{row['patient_id']} {architecture} {steps}/{args.steps} best training-patch MAE={best:.3f} HU", flush=True)
                 if input_mae > 0 and best <= 0.1 * input_mae:
@@ -120,6 +150,7 @@ def main():
             reduction = 100 * (1 - best / input_mae) if input_mae else None
             case.update(steps=steps, best_seen_patch_mae_hu=best, training_patch_reduction_percent=reduction,
                         completed=steps == args.steps or (input_mae > 0 and best <= 0.1 * input_mae))
+            save_checkpoint()
             save()
             print(json.dumps({key: value for key, value in case.items() if key != "curve"}), flush=True)
             del optimizer, model

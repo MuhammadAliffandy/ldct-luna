@@ -8,7 +8,7 @@ case "$study" in
     edges) session="$runs/edge_loss_auto_v1" ;;
     restoration) session="$runs/restoration_auto_v1" ;;
     fit) session="$runs/fit_diagnosis_v1" ;;
-    fit-convergence) session="$runs/fit_convergence_v1" ;;
+    fit-convergence) session="$runs/fit_convergence_v2" ;;
     *) echo "LDCT_STUDY must be edges, restoration, fit, or fit-convergence" >&2; exit 2 ;;
 esac
 mkdir -p "$session"
@@ -57,7 +57,7 @@ flock -n 9 || { echo "Another LDCT comparison is active. Check its progress befo
 if [[ "$study" == fit || "$study" == fit-convergence ]]; then
     diagnostic_flags=()
     if [[ "$study" == fit-convergence ]]; then
-        diagnostic_flags+=(--convergence)
+        diagnostic_flags+=(--convergence --resume)
     fi
     nohup setsid --wait "$python_bin" -I -u "$repo/scripts/diagnose_ldct_fit.py" \
         --baseline "$baseline" --session "$session" "${diagnostic_flags[@]}" \
