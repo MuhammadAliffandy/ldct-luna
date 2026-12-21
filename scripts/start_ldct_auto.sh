@@ -7,7 +7,8 @@ study="${LDCT_STUDY:-edges}"
 case "$study" in
     edges) session="$runs/edge_loss_auto_v1" ;;
     restoration) session="$runs/restoration_auto_v1" ;;
-    *) echo "LDCT_STUDY must be edges or restoration" >&2; exit 2 ;;
+    fit) session="$runs/fit_diagnosis_v1" ;;
+    *) echo "LDCT_STUDY must be edges, restoration, or fit" >&2; exit 2 ;;
 esac
 mkdir -p "$session"
 baseline="$("$python_bin" -I - "$runs" <<'PY'
@@ -52,6 +53,15 @@ elif [[ $# != 0 ]]; then
 fi
 exec 9>"$runs/gpu1_loss_comparison.lock"
 flock -n 9 || { echo "Another LDCT comparison is active. Check its progress before starting the queue."; exit 1; }
+if [[ "$study" == fit ]]; then
+    nohup setsid --wait "$python_bin" -I -u "$repo/scripts/diagnose_ldct_fit.py" \
+        --baseline "$baseline" --session "$session" \
+        </dev/null >>"$session/progress.log" 2>&1 &
+    echo "PID: $!"
+    echo "Progress: tail -F '$session/progress.log'"
+    echo "Training-only diagnostic: $session/fit_report.json"
+    exit 0
+fi
 nohup setsid --wait "$python_bin" -I -u "$repo/scripts/auto_ldct_optimization.py" \
     --baseline "$baseline" --session "$session" --hours "${LDCT_AUTO_HOURS:-12}" --study "$study" \
     </dev/null >>"$session/progress.log" 2>&1 &
