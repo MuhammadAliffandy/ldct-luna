@@ -108,12 +108,17 @@ def main():
         if destination.exists():
             if report.exists() and json.loads(report.read_text()).get("state") in {"complete", "complete_with_warnings"}:
                 return json.loads(report.read_text())
-            destination.rename(destination.with_name(destination.name + f"_partial_{time.time_ns()}"))
+            if not report.exists():
+                destination.rename(destination.with_name(destination.name + f"_partial_{time.time_ns()}"))
         status("evaluating", run_dir=str(run_dir))
-        gpu = get_gpu()
+        device = os.environ.get("LDCT_EVAL_DEVICE", "cuda")
+        if device not in {"cuda", "cpu"}:
+            raise ValueError("LDCT_EVAL_DEVICE must be cuda or cpu")
+        gpu = get_gpu() if device == "cuda" else ""
         run([sys.executable, "-I", "-u", str(repo / "evaluate_ldct_run.py"),
              "--run-dir", str(run_dir), "--output", str(destination),
-             "--infer-missing", "--gpu", gpu, "--patch", "64", "160", "160"],
+             "--infer-missing", "--gpu", gpu, "--patch", "64", "160", "160",
+             "--device", device, "--resume-output"],
             destination.with_suffix(".log"), {**os.environ, "CUDA_VISIBLE_DEVICES": gpu})
         return json.loads(report.read_text())
 

@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--low-uid", help="Select a pair when the manifest contains more than one")
     parser.add_argument("--patch", nargs=3, type=int, default=[64, 128, 128])
     parser.add_argument("--overlap", type=float, default=0.5)
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     args = parser.parse_args()
     work = args.work_dir.expanduser().resolve()
     manifest = args.manifest.expanduser().resolve() if args.manifest else work / "denoising_pairs.csv"
@@ -110,7 +111,7 @@ def main():
     output = args.output.expanduser().resolve() if args.output else work / "results" / row["low_uid"]
     if min(args.patch) < 4 or not 0 <= args.overlap < 1:
         parser.error("Patch dimensions >=4 and overlap in [0,1) required")
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+    if args.device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         raise RuntimeError("This DGX inference configuration requires CUDA with BF16 support")
     source, reference = sitk.ReadImage(row["low_image"]), sitk.ReadImage(row["full_image"])
     if source.GetDimension() != 3 or source.GetNumberOfComponentsPerPixel() != 1:
@@ -121,7 +122,7 @@ def main():
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if state.get("architecture") not in ARCHITECTURE_WIDTHS or state.get("normalization") != "HU_clip_1000_div_1000":
         raise ValueError("Checkpoint architecture or normalization is incompatible")
-    device = torch.device("cuda")
+    device = torch.device(args.device)
     model = build_model(state["architecture"]).to(device)
     model.load_state_dict(state["model_state_dict"], strict=True)
     array = sitk.GetArrayFromImage(source).astype(np.float32)
@@ -144,7 +145,7 @@ def main():
               "evaluation_role": "descriptive case comparison; no held-out performance claim",
               "metric_domain": "all voxels on the same native grid, HU clipped to [-1000,1000]; PSNR range=2000 HU",
               "outside_window_output": "source HU retained outside [-1000,1000]",
-              "patch_zyx": args.patch, "overlap": args.overlap,
+              "patch_zyx": args.patch, "overlap": args.overlap, "device": args.device,
               "frame_uid_exception_reviewed": row.get("frame_uid_exception_reviewed", ""),
               "frame_uid_exception_auto_screened": row.get("frame_uid_exception_auto_screened", ""),
               "review_note": row.get("review_note", ""),

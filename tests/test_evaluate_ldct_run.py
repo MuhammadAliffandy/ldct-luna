@@ -84,7 +84,8 @@ class EvaluationTests(unittest.TestCase):
             prediction = run / "predictions/denoised.nii.gz"
             sitk.WriteImage(sitk.GetImageFromArray(np.full((9, 12, 13), 50, np.float32)), str(prediction))
             (run / "predictions/metrics.json").write_text(json.dumps({"patient_id": "C016", "low_uid": "C016low",
-                "checkpoint": str(checkpoint), "checkpoint_epoch": 99, "manifest": str(manifest)}))
+                "checkpoint": str(checkpoint), "checkpoint_epoch": 99, "manifest": str(manifest),
+                "patch_zyx": [64, 128, 128], "overlap": 0.5}))
             output = root / "evaluation"
             original = checkpoint.read_bytes()
             result = subprocess.run([sys.executable, "-I", "-u", str(Path(__file__).resolve().parents[1] / "scripts/evaluate_ldct_run.py"),

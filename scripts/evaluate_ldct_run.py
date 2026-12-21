@@ -193,7 +193,9 @@ def evaluate_run(args):
         datetime.now(ZoneInfo("Asia/Jakarta")).strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}")
     if output == run or any(output.is_relative_to(Path(row[key]).resolve().parent) for row in rows + selected for key in ("low_image", "full_image")):
         raise ValueError("Evaluation output must be separate from the run root and source image folders")
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(parents=True, exist_ok=args.resume_output)
+    prior_report = output / "evaluation_report.json"
+    prior = json.loads(prior_report.read_text()) if args.resume_output and prior_report.exists() else None
     (output / "training_manifest.csv").write_bytes(manifest.read_bytes())
     if test_mode:
         (output / "test_manifest.csv").write_bytes(inference_manifest.read_bytes())
@@ -220,6 +222,14 @@ def evaluate_run(args):
     if test_mode:
         report.update(test_patient_ids=sorted({row["patient_id"] for row in selected}),
                       test_manifest_sha256=inference_manifest_hash)
+    if prior:
+        for key in ("checkpoint_sha256", "manifest_sha256", "protocol", "test_manifest_sha256"):
+            if prior.get(key) != report.get(key):
+                raise ValueError(f"Cannot resume evaluation with different {key}")
+        report["cases"] = prior["cases"]
+        for case in report["cases"]:
+            if any(digest(Path(item["path"])) != item["sha256"] for item in case["files"].values()):
+                raise ValueError("Previously evaluated files changed")
     log = run / "model/metrics.jsonl"
     records = [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.exists() else []
     scores = [row for row in records if row.get("epoch_complete") and row.get("val_patch_psnr_db") is not None]
@@ -239,29 +249,35 @@ def evaluate_run(args):
         temporary.write_text(json.dumps(report, indent=2, allow_nan=False))
         temporary.replace(path)
     save()
+    completed = {(case["patient_id"], case["low_uid"]) for case in report["cases"]}
     for number, row in enumerate(selected, 1):
+        if (row["patient_id"], row["low_uid"]) in completed:
+            print(f'Reusing completed case: {row["patient_id"]}', flush=True)
+            continue
         print(f'Evaluating {number}/{len(selected)}: {row["patient_id"]} {row["low_uid"]}', flush=True)
         try:
             case_dir = output / f"case_{number:03d}"
-            case_dir.mkdir()
+            case_dir.mkdir(exist_ok=args.resume_output)
             prediction = None if test_mode else cached_prediction(run, row, checkpoint, state["epoch"], manifest, args.patch)
             reused = prediction is not None
             if prediction is None:
                 if not args.infer_missing:
                     raise ValueError("No matching cached prediction; rerun with --infer-missing")
                 from run_ldct_overnight import idle_gpu
-                gpu = idle_gpu(args.gpu, max_used_mib=args.gpu_max_used_mib)
-                if gpu is None:
+                gpu = idle_gpu(args.gpu, max_used_mib=args.gpu_max_used_mib) if args.device == "cuda" else ""
+                if args.device == "cuda" and gpu is None:
                     raise RuntimeError("No idle permitted GPU for missing inference; existing jobs were left running")
                 command = [sys.executable, "-I", "-u", str(Path(__file__).with_name("infer_ldct_denoising.py")),
                     "--manifest", str(output / "test_manifest_resolved.csv" if test_mode else manifest),
                     "--checkpoint", str(checkpoint), "--low-uid", row["low_uid"],
-                    "--output", str(case_dir / "inference"), "--patch", *map(str, args.patch)]
+                    "--output", str(case_dir / "inference"), "--patch", *map(str, args.patch),
+                    "--device", args.device]
                 if test_mode:
                     command.append("--test-manifest")
                 with (case_dir / "inference.log").open("w") as handle:
                     subprocess.run(command, env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu},
-                                   stdout=handle, stderr=subprocess.STDOUT, check=True, timeout=900)
+                                   stdout=handle, stderr=subprocess.STDOUT, check=True,
+                                   timeout=900 if args.device == "cuda" else 7200)
                 prediction = case_dir / "inference/denoised.nii.gz"
             print("Checking native geometry and computing volume metrics", flush=True)
             paths = {"input": Path(row["low_image"]), "denoised": prediction, "reference": Path(row["full_image"])}
@@ -316,6 +332,8 @@ def main():
     parser.add_argument("--expected-epoch", type=int, help="Require this epoch in the saved best checkpoint")
     parser.add_argument("--infer-missing", action="store_true", help="Infer missing cases using an idle permitted GPU")
     parser.add_argument("--gpu", default="auto")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--resume-output", action="store_true", help="Reuse verified completed cases in the output")
     parser.add_argument("--gpu-max-used-mib", type=int, default=2048,
                         help="Exclusive upper bound on used GPU memory before inference")
     parser.add_argument("--patch", type=int, nargs=3, default=(64, 128, 128), metavar=("Z", "Y", "X"),
