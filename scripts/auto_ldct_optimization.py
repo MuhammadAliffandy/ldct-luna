@@ -94,11 +94,32 @@ def main():
             raise SystemExit(0)
 
     def get_gpu():
+        selection = os.environ.get("LDCT_GPU", "auto")
         while not stopping and time.time() < deadline:
-            gpu = idle_gpu(os.environ.get("LDCT_GPU", "auto"))
+            snapshot = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,uuid,memory.used,utilization.gpu",
+                 "--format=csv,noheader,nounits"],
+                check=True, capture_output=True, text=True, timeout=15,
+            ).stdout
+            visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+            allowed = None if visible is None else {item.strip() for item in visible.split(",")}
+            eligible = []
+            for line in snapshot.splitlines():
+                index, uuid, memory, utilization = (item.strip() for item in line.split(","))
+                if selection != "auto" and selection not in {index, uuid}:
+                    continue
+                if allowed is None or allowed & {index, uuid}:
+                    eligible.append(index)
+            if not eligible:
+                status("gpu_selection_unavailable", requested_gpu=selection,
+                       cuda_visible_devices=visible, gpu_snapshot=snapshot)
+                raise SystemExit("Requested GPU is missing or excluded by CUDA_VISIBLE_DEVICES")
+            gpu = idle_gpu(selection)
             if gpu is not None:
                 return gpu
-            status("waiting_for_gpu")
+            status("waiting_for_gpu", requested_gpu=selection, cuda_visible_devices=visible,
+                   requirement="Used memory <2048 MiB and utilization <20%",
+                   gpu_snapshot=snapshot)
             time.sleep(30)
         status("paused_at_budget")
         raise SystemExit(0)
